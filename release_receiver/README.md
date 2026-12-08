@@ -31,6 +31,89 @@ across process restarts — so a distributor that was offline while the
 same channel was published twice still receives both intermediate
 batches (and can read the releases they point at) when it comes back.
 
+## Cross-instance identity and online cutover
+
+The receiver above is one store.  Two deployments keep independent data
+directories (in separate containers) and each allocates its own local
+release numbers from 1, so the same local id — two releases both called
+`1` — names different packages on the two stores.  The gateway layer in
+`release_gateway.h` solves that with a location-independent **global
+release identifier**
+
+```
+<instance-id>.<local-release-id>
+```
+
+(`a7f.3`, `b2e.3`, …).  The instance id (1–16 lowercase alphanumeric
+characters) is generated and persisted inside the store's own data
+directory when it is first attached, and every successful reception
+returns the global id clients must use to read the release afterwards.
+`a7f.1` and `b2e.1` therefore always resolve to the two distinct
+releases each instance published locally as number 1.
+
+* **Reception returns a durable, location-independent id.**  Uploads go
+  through a fleet entry address (`rgw_fleet_begin_upload()` …
+  `rgw_fleet_upload_complete()`); on success the response carries the
+  global id, which is persisted both in the store's alias table and via
+  a permanent GC pin so it stays readable forever.
+* **Verified import, not a blind file copy.**  Moving traffic from a
+  source instance to a target (`rgw_fleet_cutover()`) imports every
+  confirmed source release by re-packing its verified tree as a fresh
+  ZIP and feeding it through an ordinary reception session on the
+  target.  The target therefore runs the identical whole-package
+  manifest/length/SHA-256 verification a client upload receives; an
+  import only succeeds when the content and manifest match byte for
+  byte.  The target then records `global id -> new local id` aliases, so
+  the original identifier reads the imported copy.  Re-importing an id
+  already present is an idempotent no-op.
+* **Online cutover with continuous writers.**  Coordination is entirely
+  file-based (fleet lock, a cutover phase file and one token per
+  in-flight reception), so it works across separate processes and
+  containers, not just threads.  When cutover starts it publishes a
+  `cutting` phase, waits for receptions already in flight on the source
+  to finish (in two drain/import waves so a finalize landing during the
+  cutover is also imported), then atomically rewrites the routing table
+  so every entry address that pointed at the source now points at the
+  target and releases the phase back to idle.  Read requests are never
+  blocked; a reception that starts while the flip is in progress blocks
+  briefly and then lands on the target — no client ever receives a
+  routing failure.  After the cutover the source serves no address (it
+  can be shut down), all new packages are received by the target, and
+  every pre- and in-cutover global id still reads its exact original
+  content from the target.
+* **Reads follow the identifier across the cutover.**
+  `rgw_fleet_open_reader()` first tries the origin instance and then
+  every other attached instance, so an id remains usable while the
+  origin is alive and afterwards through the target's import alias.
+  A durable `instances.tsv` registry maps instance ids to store roots,
+  so a fresh process (for example the read CLI) reopens the stores and
+  resolves ids without any in-memory state.
+* **Crash safety of the cutover itself.**  The phase file records the
+  exact `source -> target` cutover while it runs; if the administrator
+  process dies mid-way, re-running the same cutover resumes it, and
+  tokens left by crashed upload processes are reaped by pid check.
+  All routing, registry, alias and phase updates use atomic
+  temp-file-and-rename with `fsync`, and the core store keeps its
+  framed, checksummed, crash-recoverable commit log underneath.
+
+### Fleet on-disk layout
+
+```
+<fleet-dir>/
+  lock                 # flock serializing routing/phase/registry edits
+  routes.tsv           # entry-address <TAB> instance-id (atomic replace)
+  instances.tsv        # instance-id <TAB> store-root (reopen registry)
+  state.tsv            # cutover phase (idle/cutting) plus src/dst
+  uploads/up-<pid>-n   # one token per in-flight reception
+<store-root>/gateway/
+  instance             # this store's persisted instance id
+  aliases.tsv          # global-id <TAB> local-id (native + imports)
+  lock                 # serializes alias/import edits on this store
+  import-tmp/          # scratch ZIPs used during verified import
+<store-root>/pins/gateway/<local-id>   # permanent GC pins for aliases
+```
+
+
 ## Guarantees
 
 * **Whole-package verification before activation.**  An archive is
@@ -283,8 +366,8 @@ override with `LA_PREFIX`/`LA_INC` or adapt to an installed
 libarchive:
 
 ```sh
-make CC=gcc            # librr.a, rrtool, rr_tests, rr_channels_tests
-make CC=gcc check      # all C suites + Python resilience harness
+make CC=gcc            # librr.a, rrtool, rrgateway, all test binaries
+make CC=gcc check      # all C suites + Python resilience/cutover harnesses
 ./run_tests.sh         # fixtures, build, every test
 ```
 
@@ -314,6 +397,30 @@ rrtool subs      <root>                # list subscribers and positions
 mutation command is a separate process, so the CLI also exercises the
 cross-process locking and recovery paths.
 
+### Gateway command line tool (`rrgateway`)
+
+Each subcommand is a separate process coordinating through the fleet
+directory, so running several concurrently models the two-container
+deployment (uploaders and the cutover administrator are different
+processes):
+
+```sh
+rrgateway instance <store-root> [instance-id]   # open/create a store; print id
+rrgateway attach   <fleet-dir> <address> <store-root>  # route an address
+rrgateway receive  <fleet-dir> <address> <manifest> <zip>
+                                                # upload; prints the global id
+RR_CHUNK=1 rrgateway receive ...                # force small feed chunks
+rrgateway read     <fleet-dir> <global-id> <path>   # stream one verified file
+rrgateway list     <fleet-dir>                  # address<TAB>instance-id routes
+rrgateway aliases  <store-root>                # global-id<TAB>local-id
+rrgateway cutover  <fleet-dir> <src-root> <dst-root>  # online traffic cutover
+rrgateway shut     <fleet-dir> <store-root>    # "shut" or "routed"
+```
+
+A client only ever needs its original entry `address` (for uploads) and
+the `global-id` printed by a successful reception (for reads); both keep
+working unchanged across the cutover.
+
 ## Tests
 
 ```sh
@@ -324,7 +431,9 @@ RR_FIXTURES=/tmp/rr-fixtures \
 LD_LIBRARY_PATH=/workspace/.la-build/.libs ./rr_channels_tests
 RR_FIXTURES=/tmp/rr-fixtures \
 LD_LIBRARY_PATH=/workspace/.la-build/.libs ./rr_sub_tests
+LD_LIBRARY_PATH=/workspace/.la-build/.libs ./rr_gateway_tests
 python3 -I tests/test_resilience.py
+python3 -I tests/test_gateway_cutover.py
 ```
 
 * `tests/rr_tests.c` — the original 21 tests (SHA-256 vectors,
@@ -364,3 +473,22 @@ python3 -I tests/test_resilience.py
   successful later reception; and a cross-process publish/subscribe
   run with a `kill -9` between read and acknowledgement, a torn
   acknowledgement record and final reclamation checks.
+* `tests/rr_gateway_tests.c` — 10 cross-instance gateway tests:
+  global-id make/parse validation; persisted instance ids and
+  mismatched-id rejection; two stores producing distinct releases with
+  the same local number 1; verified import with alias + permanent GC
+  pin and idempotent re-import; rejection of a damaged archive; route
+  flip with both pre-cutover identifiers reading identical content from
+  the target; post-cutover uploads landing on the target; a two-thread
+  concurrent cutover with no failures and every confirmed id readable;
+  a slow chunked upload held open across the cutover that commits on the
+  source and is imported to the target; and alias/route persistence
+  across a full process restart.
+* `tests/test_gateway_cutover.py` — multi-process end-to-end cutover:
+  two independent clients (separate processes per CLI call) continuously
+  upload legal packages through their original entry addresses and read
+  back confirmed releases before, during and after an administrator
+  cutover; asserts zero unexpected failures, both addresses ending on the
+  target, the source shut, all 100+ confirmed global ids — including the
+  two distinct local `1` releases — still reading byte-identical content
+  after the cutover.
