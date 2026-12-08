@@ -38,6 +38,24 @@
  *
  *   rrtool snapcat   <root> <channel> <relative-path>
  *       Open a snapshot over <channel> and stream one of its files.
+ *
+ *   rrtool subreg    <root> <name>
+ *       Register a distributor subscription (idempotent).
+ *
+ *   rrtool subread   <root> <name>
+ *       Print the subscriber's earliest unacknowledged batch: a first
+ *       line "seq<TAB>n" followed by "channel<TAB>expect<TAB>target"
+ *       lines, or "empty" when nothing is pending.
+ *
+ *   rrtool suback    <root> <name> <publish-seq>
+ *       Acknowledge the pending batch by its publish sequence number.
+ *
+ *   rrtool subcat    <root> <name> <channel> <relative-path>
+ *       Stream one file of a channel's target release from the
+ *       subscriber's pending batch view.
+ *
+ *   rrtool subs      <root>
+ *       List registered subscribers and their positions.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -720,13 +738,187 @@ tool_snapcat(int argc, char **argv)
 	return 0;
 }
 
+static int
+tool_subreg(int argc, char **argv)
+{
+	struct rr_receiver *rcv;
+	struct rr_error err;
+
+	if (argc != 2) {
+		fprintf(stderr, "usage: rrtool subreg <root> <name>\n");
+		return 2;
+	}
+	rcv = rr_receiver_open(argv[0], &err);
+	if (rcv == NULL) {
+		fprintf(stderr, "receiver open: %s\n", rr_error_message(&err));
+		return 1;
+	}
+	if (rr_sub_register(rcv, argv[1], &err) != RR_OK) {
+		fprintf(stderr, "subreg: %s\n", rr_error_message(&err));
+		rr_receiver_close(rcv);
+		return 1;
+	}
+	printf("registered subscriber %s\n", argv[1]);
+	rr_receiver_close(rcv);
+	return 0;
+}
+
+static int
+tool_subread(int argc, char **argv)
+{
+	struct rr_receiver *rcv;
+	struct rr_subview *view;
+	struct rr_error err;
+	size_t i, n;
+
+	if (argc != 2) {
+		fprintf(stderr, "usage: rrtool subread <root> <name>\n");
+		return 2;
+	}
+	rcv = rr_receiver_open(argv[0], &err);
+	if (rcv == NULL) {
+		fprintf(stderr, "receiver open: %s\n", rr_error_message(&err));
+		return 1;
+	}
+	if (rr_sub_read(rcv, argv[1], &view, &err) != RR_OK) {
+		fprintf(stderr, "subread: %s\n", rr_error_message(&err));
+		rr_receiver_close(rcv);
+		return 1;
+	}
+	if (view == NULL) {
+		printf("empty\n");
+		rr_receiver_close(rcv);
+		return 0;
+	}
+	printf("seq\t%llu\n", (unsigned long long)rr_subview_seq(view));
+	n = rr_subview_op_count(view);
+	for (i = 0; i < n; i++)
+		printf("%s\t%llu\t%llu\n", rr_subview_op_channel(view, i),
+		    (unsigned long long)rr_subview_op_expect(view, i),
+		    (unsigned long long)rr_subview_op_target(view, i));
+	rr_subview_close(view);
+	rr_receiver_close(rcv);
+	return 0;
+}
+
+static int
+tool_suback(int argc, char **argv)
+{
+	struct rr_receiver *rcv;
+	struct rr_error err;
+	uint64_t seq;
+	int ok;
+
+	if (argc != 3) {
+		fprintf(stderr,
+		    "usage: rrtool suback <root> <name> <publish-seq>\n");
+		return 2;
+	}
+	seq = parse_id_arg(argv[2], &ok);
+	if (!ok) {
+		fprintf(stderr, "publish-seq must be a non-negative id\n");
+		return 2;
+	}
+	rcv = rr_receiver_open(argv[0], &err);
+	if (rcv == NULL) {
+		fprintf(stderr, "receiver open: %s\n", rr_error_message(&err));
+		return 1;
+	}
+	if (rr_sub_ack(rcv, argv[1], seq, &err) != RR_OK) {
+		fprintf(stderr, "suback: %s\n", rr_error_message(&err));
+		rr_receiver_close(rcv);
+		return 1;
+	}
+	printf("acknowledged publish %llu for %s\n",
+	    (unsigned long long)seq, argv[1]);
+	rr_receiver_close(rcv);
+	return 0;
+}
+
+static int
+tool_subcat(int argc, char **argv)
+{
+	struct rr_receiver *rcv;
+	struct rr_subview *view;
+	struct rr_error err;
+	FILE *f;
+	char buf[65536];
+	size_t n;
+
+	if (argc != 4) {
+		fprintf(stderr,
+		    "usage: rrtool subcat <root> <name> <channel> <path>\n");
+		return 2;
+	}
+	rcv = rr_receiver_open(argv[0], &err);
+	if (rcv == NULL) {
+		fprintf(stderr, "receiver open: %s\n", rr_error_message(&err));
+		return 1;
+	}
+	if (rr_sub_read(rcv, argv[1], &view, &err) != RR_OK) {
+		fprintf(stderr, "subread: %s\n", rr_error_message(&err));
+		rr_receiver_close(rcv);
+		return 1;
+	}
+	if (view == NULL) {
+		fprintf(stderr, "subcat: no pending batch for %s\n", argv[1]);
+		rr_receiver_close(rcv);
+		return 1;
+	}
+	f = rr_subview_open_file(view, argv[2], argv[3], &err);
+	if (f == NULL) {
+		fprintf(stderr, "subcat: %s\n", rr_error_message(&err));
+		rr_subview_close(view);
+		rr_receiver_close(rcv);
+		return 1;
+	}
+	while ((n = fread(buf, 1, sizeof(buf), f)) > 0)
+		fwrite(buf, 1, n, stdout);
+	fclose(f);
+	rr_subview_close(view);
+	rr_receiver_close(rcv);
+	return 0;
+}
+
+static int
+tool_subs(int argc, char **argv)
+{
+	struct rr_receiver *rcv;
+	char **names = NULL;
+	uint64_t *cursors = NULL;
+	size_t count = 0, i;
+	struct rr_error err;
+
+	if (argc != 1) {
+		fprintf(stderr, "usage: rrtool subs <root>\n");
+		return 2;
+	}
+	rcv = rr_receiver_open(argv[0], &err);
+	if (rcv == NULL) {
+		fprintf(stderr, "receiver open: %s\n", rr_error_message(&err));
+		return 1;
+	}
+	if (rr_sub_list(rcv, &names, &cursors, &count, &err) != RR_OK) {
+		fprintf(stderr, "subs: %s\n", rr_error_message(&err));
+		rr_receiver_close(rcv);
+		return 1;
+	}
+	for (i = 0; i < count; i++)
+		printf("%s\t%llu\n", names[i],
+		    (unsigned long long)cursors[i]);
+	rr_sub_list_free(names, cursors, count);
+	rr_receiver_close(rcv);
+	return 0;
+}
+
 int
 main(int argc, char **argv)
 {
 	if (argc < 2) {
 		fprintf(stderr,
 		    "usage: rrtool <manifest|receive|list|cat|gc|"
-		    "channels|channel|batch|compact|snaplist|snapcat> ...\n");
+		    "channels|channel|batch|compact|snaplist|snapcat|"
+		    "subreg|subread|suback|subcat|subs> ...\n");
 		return 2;
 	}
 	if (strcmp(argv[1], "manifest") == 0)
@@ -760,6 +952,22 @@ main(int argc, char **argv)
 	if (strcmp(argv[1], "snapcat") == 0 ||
 	    strcmp(argv[1], "snapshot-cat") == 0)
 		return tool_snapcat(argc - 2, argv + 2);
+	if (strcmp(argv[1], "subreg") == 0 ||
+	    strcmp(argv[1], "subscribe") == 0 ||
+	    strcmp(argv[1], "sub-register") == 0)
+		return tool_subreg(argc - 2, argv + 2);
+	if (strcmp(argv[1], "subread") == 0 ||
+	    strcmp(argv[1], "sub-read") == 0)
+		return tool_subread(argc - 2, argv + 2);
+	if (strcmp(argv[1], "suback") == 0 ||
+	    strcmp(argv[1], "sub-ack") == 0)
+		return tool_suback(argc - 2, argv + 2);
+	if (strcmp(argv[1], "subcat") == 0 ||
+	    strcmp(argv[1], "sub-cat") == 0)
+		return tool_subcat(argc - 2, argv + 2);
+	if (strcmp(argv[1], "subs") == 0 ||
+	    strcmp(argv[1], "subscribers") == 0)
+		return tool_subs(argc - 2, argv + 2);
 	fprintf(stderr, "unknown subcommand %s\n", argv[1]);
 	return 2;
 }

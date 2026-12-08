@@ -61,7 +61,8 @@ enum rr_status {
 	RR_E_CONFLICT = -13,    /* batch CAS: expected state mismatch */
 	RR_E_NOT_ACCEPTED = -14,/* target is not a usable accepted release */
 	RR_E_CHANNEL = -15,     /* invalid / unknown channel          */
-	RR_E_LOG = -16          /* commit log / recovery failure      */
+	RR_E_LOG = -16,         /* commit log / recovery failure      */
+	RR_E_SUB = -17          /* invalid / unknown subscriber       */
 };
 
 /* Human-readable name of a status code (never NULL). */
@@ -71,6 +72,7 @@ struct rr_manifest;
 struct rr_receiver;
 struct rr_session;
 struct rr_reader;
+struct rr_subview;
 
 /*
  * One expected regular file: relative path, byte length and SHA-256
@@ -424,18 +426,162 @@ int rr_snapshot_read_all(struct rr_snapshot *snap, const char *channel,
     struct rr_error *err);
 
 /* ------------------------------------------------------------------ */
+/* Durable publish/subscribe for downstream distributors.              */
+/* ------------------------------------------------------------------ */
+
+/*
+ * A distributor (downstream consumer) subscribes under an independent
+ * name and then receives every successfully committed named-channel
+ * batch — in commit order, across process restarts — even when it was
+ * offline while several batches were published.  This closes the gap
+ * of plain read snapshots, which only expose the *current* channel
+ * mapping: intermediate publishes are no longer lost, and the releases
+ * they point at stay readable until every registered distributor has
+ * acknowledged them.
+ *
+ * Model:
+ *
+ *   - rr_sub_register() enrolls a name.  Delivery starts at the first
+ *     successfully committed channel batch *after* registration;
+ *     batches committed earlier are never delivered to that name.
+ *     Registering an already-known name again is a no-op, so a
+ *     distributor reconnecting after a restart simply continues.
+ *
+ *   - rr_sub_read() returns the earliest committed batch the
+ *     subscriber has not yet acknowledged, as a pinned batch view.
+ *     The view carries the batch's stable publish sequence number
+ *     (its commit-log sequence) and, for every channel of the batch,
+ *     the original (expected) release id and the target release id;
+ *     a target of 0 marks a channel clear.  While the view is open
+ *     the full files of every non-zero target release stay readable,
+ *     even if the channels move on, the log is compacted or garbage
+ *     collection runs.  When no batch is pending the read returns
+ *     RR_OK with a NULL view (an explicit empty result).  Batches
+ *     whose commit conflicted never exist and are never delivered.
+ *
+ *   - rr_sub_ack() with the publish sequence number of the pending
+ *     batch confirms it and unblocks delivery of the next batch.
+ *     Re-sending the most recently acknowledged sequence number is a
+ *     successful no-op (safe retry after a lost response); any other
+ *     sequence number that would skip the pending batch is rejected
+ *     with RR_E_CONFLICT.  Each subscriber has its own durable
+ *     position: one subscriber's acknowledgements never advance
+ *     another subscriber.
+ *
+ * Delivery records and the releases they reference are reclaimed only
+ * after *every* registered subscriber has acknowledged them (log
+ * compaction drops the fully acknowledged records; garbage collection
+ * then frees releases that also left all channels, the active pointer
+ * and every reader/view pin).  Registration and acknowledgement are
+ * framed, checksummed log records exactly like publishes: a partially
+ * written record never takes effect, while fully committed ones
+ * survive any restart.
+ */
+
+/*
+ * Enroll a distributor under `name` (same character rules as channel
+ * names).  Idempotent: re-registering a known name returns RR_OK and
+ * keeps its delivery position.  The subscription starts empty; only
+ * channel batches committed after this call are delivered.
+ */
+int rr_sub_register(struct rr_receiver *rcv, const char *name,
+    struct rr_error *err);
+
+/*
+ * Fetch the subscriber's earliest unacknowledged batch.
+ *
+ * On RR_OK, *out_view is either a pinned batch view (owned by the
+ * caller, close with rr_subview_close()) or NULL when no batch is
+ * pending — the explicit empty result.  Reading never advances the
+ * subscriber: the same batch is returned again until it is
+ * acknowledged.  Fails with RR_E_SUB when the name was never
+ * registered.
+ */
+int rr_sub_read(struct rr_receiver *rcv, const char *name,
+    struct rr_subview **out_view, struct rr_error *err);
+
+/*
+ * Acknowledge a delivered batch by its publish sequence number.  The
+ * sequence number must name the subscriber's earliest unacknowledged
+ * batch; acknowledging it makes the next batch deliverable.  A
+ * sequence number at or below the last acknowledged one is a
+ * successful no-op (idempotent retransmission).  Anything else —
+ * skipping the pending batch or naming a batch that does not exist —
+ * is rejected with RR_E_CONFLICT and the position is unchanged.
+ * RR_E_SUB when the subscriber is unknown.
+ */
+int rr_sub_ack(struct rr_receiver *rcv, const char *name,
+    uint64_t publish_seq, struct rr_error *err);
+
+/*
+ * Current durable position of a subscriber: the publish sequence
+ * number of its most recently acknowledged batch (the registration
+ * point when nothing was acknowledged yet).  RR_E_SUB when unknown.
+ */
+int rr_sub_cursor(struct rr_receiver *rcv, const char *name,
+    uint64_t *out_seq, struct rr_error *err);
+
+/*
+ * List all registered subscribers with their positions, sorted by
+ * name.  Arrays are malloc'd (names individually); free with
+ * rr_sub_list_free().
+ */
+int rr_sub_list(struct rr_receiver *rcv,
+    char ***out_names, uint64_t **out_cursors, size_t *out_count,
+    struct rr_error *err);
+void rr_sub_list_free(char **names, uint64_t *cursors, size_t count);
+
+/* Batch view accessors. */
+void rr_subview_close(struct rr_subview *view);
+
+/* Stable publish sequence number of this batch (its commit-log seq). */
+uint64_t rr_subview_seq(const struct rr_subview *view);
+
+/* Number of channel operations committed in this batch. */
+size_t rr_subview_op_count(const struct rr_subview *view);
+
+/* Channel name / original id / target id of operation index.  A
+ * target id of 0 identifies a channel clear. */
+const char *rr_subview_op_channel(const struct rr_subview *view,
+    size_t index);
+uint64_t rr_subview_op_expect(const struct rr_subview *view,
+    size_t index);
+uint64_t rr_subview_op_target(const struct rr_subview *view,
+    size_t index);
+
+/*
+ * Borrow the pinned reader for the target release of the operation on
+ * `channel` (NULL when the channel was cleared by this batch or is
+ * not part of it).  Owned by the view; use the normal rr_reader_*
+ * calls on it.
+ */
+struct rr_reader *rr_subview_reader(struct rr_subview *view,
+    const char *channel);
+
+/* Open/read one complete file of a channel's target release. */
+FILE *rr_subview_open_file(struct rr_subview *view, const char *channel,
+    const char *path, struct rr_error *err);
+int rr_subview_read_all(struct rr_subview *view, const char *channel,
+    const char *path, void **out_data, size_t *out_size,
+    struct rr_error *err);
+
+/* ------------------------------------------------------------------ */
 /* Log compaction and maintenance.                                    */
 /* ------------------------------------------------------------------ */
 
 /*
  * Compact the persistent commit log: atomically write a state snapshot
  * containing the current channel map, release registry (including
- * reclamation tombstones) and legacy active pointer, then reset the
+ * reclamation tombstones), legacy active pointer, subscriber registry
+ * and the not-yet-acknowledged delivery batches, then reset the
  * active log so the already-committed historical records and their
- * bytes are actually reclaimed.  Concurrent commits, snapshots and GC
- * may run meanwhile; the operation takes the same cross-process lock
- * and is safe to call from a background maintenance thread.  It never
- * removes release content (use rr_receiver_gc() for that).
+ * bytes are actually reclaimed.  Delivery batches every registered
+ * subscriber has acknowledged are dropped from the snapshot, so their
+ * records are freed even when other subscribers lag at later batches.
+ * Concurrent commits, snapshots and GC may run meanwhile; the
+ * operation takes the same cross-process lock and is safe to call
+ * from a background maintenance thread.  It never removes release
+ * content (use rr_receiver_gc() for that).
  */
 int rr_receiver_compact(struct rr_receiver *rcv, struct rr_error *err);
 

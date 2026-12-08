@@ -363,6 +363,158 @@ def test_kill_during_receive(tmp):
           "(%d/10)" % healthy_after)
 
 
+# ----------------------------------------------------------------------
+# Test 4: durable publish/subscribe across processes and crashes.
+# ----------------------------------------------------------------------
+
+def subread(root, name):
+    """Return (seq, [(channel, expect, target), ...]) or (None, [])."""
+    p = rr("subread", root, name)
+    lines = [ln for ln in p.stdout.splitlines() if ln.strip()]
+    if lines == ["empty"]:
+        return None, []
+    seq = None
+    ops = []
+    for ln in lines:
+        parts = ln.split("\t")
+        if parts[0] == "seq":
+            seq = int(parts[1])
+        else:
+            ops.append((parts[0], int(parts[1]), int(parts[2])))
+    return seq, ops
+
+
+def subs(root):
+    p = rr("subs", root)
+    out = {}
+    for line in p.stdout.splitlines():
+        if not line.strip():
+            continue
+        name, cur = line.split("\t")[:2]
+        out[name] = int(cur)
+    return out
+
+
+def frame_sub_ack(seq, name, acked):
+    nb = name.encode()
+    payload = len(nb).to_bytes(2, "little") + nb
+    payload += acked.to_bytes(8, "little")
+    hdr = b"RR1L"
+    hdr += len(payload).to_bytes(4, "little")
+    hdr += seq.to_bytes(8, "little")
+    hdr += (4).to_bytes(4, "little")             # RR_LOG_SUB_ACK
+    hdr += crc32_ieee(payload).to_bytes(4, "little")
+    return hdr + payload
+
+
+def test_pubsub_cross_process(tmp):
+    print("test_pubsub_cross_process")
+    root = os.path.join(tmp, "pubsub")
+    os.makedirs(root)
+    m1 = os.path.join(root, "m1.tsv")
+    m2 = os.path.join(root, "m2.tsv")
+    with open(m1, "w") as f:
+        f.write(rr("manifest", os.path.join(FIXTURES, "content")).stdout)
+    with open(m2, "w") as f:
+        f.write(rr("manifest", os.path.join(FIXTURES, "content2")).stdout)
+    rr("receive", root, m1, os.path.join(FIXTURES, "good.zip"))
+    rr("receive", root, m2, os.path.join(FIXTURES, "good2.zip"))
+    rr("subreg", root, "dist")
+
+    # The distributor is offline while the channel is published twice.
+    rr("channel", root, "ch", "0", "1")
+    rr("channel", root, "ch", "1", "2")
+
+    # GC in between must not reclaim the intermediate release.
+    rr("gc", root)
+    check(os.path.isdir(os.path.join(root, "rel-1")),
+          "rel-1 kept for the pending first delivery")
+
+    # It comes back and receives both batches in commit order.
+    seq1, ops1 = subread(root, "dist")
+    check(ops1 == [("ch", 0, 1)], "first offline batch is ch 0->1 (%s)"
+          % (ops1,))
+
+    # A distributor process killed between the read and the ack gets
+    # the same batch redelivered on its next run.
+    p = subprocess.Popen([RRTOOL, "subread", root, "dist"],
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         env=env())
+    time.sleep(0.01)
+    p.kill()
+    p.wait()
+    seq1b, ops1b = subread(root, "dist")
+    check(seq1b == seq1 and ops1b == ops1,
+          "kill -9 before ack redelivers the same batch")
+
+    # The pending view serves the intermediate release's content.
+    binp = subprocess.run([RRTOOL, "subcat", root, "dist", "ch", "a.txt"],
+                          capture_output=True, env=env(), timeout=60)
+    want = sha256_file(os.path.join(FIXTURES, "content", "a.txt"))
+    check(binp.returncode == 0 and
+          hashlib.sha256(binp.stdout).hexdigest() == want,
+          "pending view reads rel-1 content")
+
+    # Acks that skip the pending batch are rejected; the right one works.
+    p = rr("suback", root, "dist", str(seq1 + 1), check_rc=False)
+    check(p.returncode != 0, "skipping ack rejected")
+    rr("suback", root, "dist", str(seq1))
+    rr("suback", root, "dist", str(seq1))  # idempotent retransmission
+    seq2, ops2 = subread(root, "dist")
+    check(ops2 == [("ch", 1, 2)], "second offline batch is ch 1->2 (%s)"
+          % (ops2,))
+    rr("suback", root, "dist", str(seq2))
+    seq3, ops3 = subread(root, "dist")
+    check(seq3 is None, "caught up after both acks")
+
+    # A torn ack record appended to the log changes nothing, and the
+    # next legal publish/ack truncates it.
+    logp = os.path.join(root, "log", "commit.log")
+    with open(logp, "ab") as f:
+        f.write(frame_sub_ack(999, "dist", 12345)[:20])
+    check(subs(root).get("dist") == seq2,
+          "torn ack did not move the cursor (%s)" % subs(root))
+    rr("channel", root, "ch", "2", "1")
+    seq4, ops4 = subread(root, "dist")
+    check(ops4 == [("ch", 2, 1)], "publish after torn ack delivered")
+    rr("suback", root, "dist", str(seq4))
+
+    # One more package: the previously delivered releases leave every
+    # reference (channel, active, subscription) and must be reclaimed.
+    m3 = os.path.join(root, "m3.tsv")
+    with open(m3, "w") as f:
+        f.write(rr("manifest", os.path.join(FIXTURES, "content2")).stdout)
+    rr("receive", root, m3, os.path.join(FIXTURES, "good2.zip"))
+    rr("channel", root, "ch", "1", "3")
+    seq5, ops5 = subread(root, "dist")
+    check(ops5 == [("ch", 1, 3)], "third publish delivered")
+    rr("suback", root, "dist", str(seq5))
+
+    # Maintenance frees everything once all subscribers caught up.
+    rr("compact", root)
+    check(os.path.getsize(logp) == 0, "commit log reclaimed")
+    # The subread process killed above may have leaked its durable view
+    # and reader pins; like a crashed reader's pin in the base receiver
+    # they keep their target alive until the stale tokens are swept.
+    pins = os.path.join(root, "pins")
+    for tok in os.listdir(pins):
+        if tok.startswith(("subv-", "reader-")):
+            shutil.rmtree(os.path.join(pins, tok))
+    rr("gc", root)
+    check(not os.path.isdir(os.path.join(root, "rel-1")),
+          "rel-1 reclaimed once unreferenced")
+    check(not os.path.isdir(os.path.join(root, "rel-2")),
+          "rel-2 reclaimed once unreferenced")
+    check(os.path.isdir(os.path.join(root, "rel-3")),
+          "rel-3 kept (channel + active)")
+    rr("compact", root)  # reclaim the GC tombstone record as well
+    check(os.path.getsize(logp) == 0, "commit log reclaimed after gc")
+    check(subs(root).get("dist") == seq5,
+          "subscriber position survives compaction")
+    seq6, _ = subread(root, "dist")
+    check(seq6 is None, "subscriber caught up at the end")
+
+
 def main():
     ensure_fixtures()
     if not os.path.exists(RRTOOL):
@@ -373,6 +525,7 @@ def main():
         test_cross_process_storm(tmp)
         test_torn_and_garbage_tails(tmp)
         test_kill_during_receive(tmp)
+        test_pubsub_cross_process(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print("\n%d resilience failure(s)" % len(failures))

@@ -11,7 +11,7 @@ LDLIBS    += -larchive -lpthread
 
 CORE_OBJS = release_receiver.o rr_sha256.o
 
-all: librr.a rrtool rr_tests rr_channels_tests
+all: librr.a rrtool rr_tests rr_channels_tests rr_sub_tests
 
 librr.a: $(CORE_OBJS)
 	$(AR) rcs $@ $^
@@ -25,6 +25,9 @@ rr_tests: tests/rr_tests.o librr.a
 rr_channels_tests: tests/rr_channels_tests.o librr.a
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/rr_channels_tests.o librr.a $(LDLIBS)
 
+rr_sub_tests: tests/rr_sub_tests.o librr.a
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/rr_sub_tests.o librr.a $(LDLIBS)
+
 %.o: %.c release_receiver.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c -o $@ $<
 
@@ -33,15 +36,18 @@ tests/%.o: tests/%.c release_receiver.h
 
 FIXTURES ?= /tmp/rr-fixtures
 
-check: rr_tests rr_channels_tests
+check: rr_tests rr_channels_tests rr_sub_tests rrtool
 	python3 -I tests/make_fixtures.py "$(FIXTURES)" >/dev/null
 	RR_FIXTURES="$(FIXTURES)" \
 	LD_LIBRARY_PATH=$(LA_PREFIX)/.libs ./rr_tests
 	RR_FIXTURES="$(FIXTURES)" \
 	LD_LIBRARY_PATH=$(LA_PREFIX)/.libs ./rr_channels_tests
+	RR_FIXTURES="$(FIXTURES)" \
+	LD_LIBRARY_PATH=$(LA_PREFIX)/.libs ./rr_sub_tests
 	python3 -I tests/test_resilience.py
 
 clean:
-	rm -f *.o tests/*.o librr.a rrtool rr_tests rr_channels_tests
+	rm -f *.o tests/*.o librr.a rrtool rr_tests rr_channels_tests \
+		rr_sub_tests
 
 .PHONY: all check clean

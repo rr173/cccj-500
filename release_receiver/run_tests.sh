@@ -16,4 +16,5 @@ export LD_LIBRARY_PATH="$LA_PREFIX/.libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
 ./rr_tests
 ./rr_channels_tests
+./rr_sub_tests
 python3 -I tests/test_resilience.py

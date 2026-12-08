@@ -22,6 +22,15 @@ checksummed **commit log** with atomic state snapshots and log
 compaction, so crashes (including a partially written final record)
 leave only fully committed results.
 
+For downstream distributors the receiver additionally keeps a
+**durable publish/subscribe log** on top of the channel transactions:
+every successfully committed channel batch becomes a delivery record
+with a stable publish sequence number, and each registered
+**subscriber** consumes the batches in order, at its own position,
+across process restarts — so a distributor that was offline while the
+same channel was published twice still receives both intermediate
+batches (and can read the releases they point at) when it comes back.
+
 ## Guarantees
 
 * **Whole-package verification before activation.**  An archive is
@@ -51,25 +60,50 @@ leave only fully committed results.
   `rr_snapshot_close()` the mapping and every file read through the
   snapshot are frozen, even when channels switch/clear, the log is
   compacted or releases are garbage-collected meanwhile.
+* **Durable publish/subscribe for distributors.**  A distributor
+  registers an independent subscriber name once
+  (`rr_sub_register()`); delivery starts at the first channel batch
+  committed *after* registration.  `rr_sub_read()` returns the
+  subscriber's earliest unacknowledged batch as a pinned view: the
+  stable publish sequence number plus, for every channel in the batch,
+  the original and target release id (target `0` marks a clear), with
+  all non-empty target releases fully readable from the view.  An
+  explicit empty result (`RR_OK` + `NULL` view) means nothing is
+  pending; conflicting publishes never produce deliveries.
+  `rr_sub_ack()` with the pending batch's publish sequence number
+  confirms it and unblocks the next one; re-sending the last
+  successful acknowledgement is a successful no-op, anything that
+  would skip the pending batch is rejected (`RR_E_CONFLICT`), and one
+  subscriber's acknowledgements never advance another subscriber.
+  Registration, positions and unacknowledged batches live in the same
+  framed, checksummed commit log and compacted state snapshots as the
+  channel state, so a partially written publish or acknowledgement
+  record never takes effect and everything committed survives
+  restarts.
 * **Reference-counted, durable garbage collection.**  A release is
   reclaimable only when it is referenced by no channel, the legacy
-  `active` pointer, and no open reader/snapshot (in-memory refcounts
-  plus on-disk `pins/` markers visible to other handles/processes).
-  Reclamation is first committed as a tombstone record in the log
-  before the directory is removed; a reclaimed id can therefore never
-  be targeted again, even after restart or compaction.
+  `active` pointer, no unacknowledged subscription batch, and no open
+  reader/snapshot/batch-view (in-memory refcounts plus on-disk `pins/`
+  markers visible to other handles/processes).  Reclamation is first
+  committed as a tombstone record in the log before the directory is
+  removed; a reclaimed id can therefore never be targeted again, even
+  after restart or compaction.
 * **Persistent commit log with compaction and crash recovery.**  Every
-  release publication and every channel batch / GC is one framed
-  record (`magic + length + seq + type + CRC-32 + payload`) appended
-  and `fsync`ed.  On open a compacted `log/state` snapshot (when
-  present) is loaded and the active `log/commit.log` replayed; a
-  partial or CRC-invalid tail (a transaction whose log write was cut
-  short by `kill -9`/power loss) stops replay and has no effect; the
-  next writer truncates that tail before appending.
+  release publication, channel batch, subscriber registration, batch
+  acknowledgement and GC is one framed record
+  (`magic + length + seq + type + CRC-32 + payload`) appended and
+  `fsync`ed.  On open a compacted `log/state` snapshot (when present)
+  is loaded and the active `log/commit.log` replayed; a partial or
+  CRC-invalid tail (a transaction whose log write was cut short by
+  `kill -9`/power loss) stops replay and has no effect; the next
+  writer truncates that tail before appending.
   `rr_receiver_compact()` atomically installs a state snapshot covering
-  all records and resets the log to zero bytes, so pre-compaction
-  history is actually reclaimed.  Compaction and GC are safe to run
-  from background threads/processes concurrently with writers and
+  all records — including the subscriber registry and the delivery
+  batches not yet acknowledged by every subscriber — and resets the
+  log to zero bytes, so pre-compaction history and fully acknowledged
+  delivery records are actually reclaimed, even when other subscribers
+  lag at later batches.  Compaction and GC are safe to run from
+  background threads/processes concurrently with writers and
   long-lived snapshots.
 * **Precise error locations.**  Errors carry a status code, the
   offending member path (when applicable) and the member header byte
@@ -120,12 +154,15 @@ leave only fully committed results.
   pins/                         # durable read pins
     reader-XXXXXX/<id>          # one token dir per legacy reader
     snap-XXXXXX/<id>            # one token dir per multi-channel snapshot
+    subv-XXXXXX/<id>            # one token dir per open batch view
 ```
 
 The log and `log/state` are the source of truth for the channel map,
-the release registry (including tombstones), the legacy active pointer
-and the monotonic sequence/ids.  The `channels/` and `active`
-symlinks are a materialized view reconciled at every open and commit.
+the release registry (including tombstones), the legacy active
+pointer, the subscriber registry with per-subscriber delivery
+positions, the retained (not fully acknowledged) delivery batches and
+the monotonic sequence/ids.  The `channels/` and `active` symlinks are
+a materialized view reconciled at every open and commit.
 
 ## Manifest format
 
@@ -193,6 +230,41 @@ rr_snapshot_close(snap);
 `rr_snapshot_reader(snap, channel)` borrows the underlying
 `rr_reader *` for the ordinary `rr_reader_*` calls.
 
+Durable distributor subscriptions:
+
+```c
+rr_sub_register(rcv, "dist-eu", &err);          /* idempotent */
+
+struct rr_subview *v;
+int rc = rr_sub_read(rcv, "dist-eu", &v, &err);
+if (rc == RR_OK && v == NULL) {
+    /* explicit empty result: nothing pending */
+} else if (rc == RR_OK) {
+    uint64_t pub = rr_subview_seq(v);           /* stable publish seq */
+    for (size_t i = 0; i < rr_subview_op_count(v); i++) {
+        const char *ch = rr_subview_op_channel(v, i);
+        uint64_t from = rr_subview_op_expect(v, i);   /* original id */
+        uint64_t to = rr_subview_op_target(v, i);     /* 0 = cleared */
+        if (to != 0) {
+            void *buf; size_t len;
+            rr_subview_read_all(v, ch, "dir/b.txt", &buf, &len, &err);
+            /* ... ship the complete files of the target release ... */
+            free(buf);
+        }
+    }
+    rr_sub_ack(rcv, "dist-eu", pub, &err);      /* then next batch */
+    rr_subview_close(v);
+}
+```
+
+`rr_sub_cursor()` reports a subscriber's durable position and
+`rr_sub_list()` enumerates all subscribers.  A subscriber's pending
+batches and open views pin their target releases against GC exactly
+like reader/snapshot pins; once every registered subscriber has
+acknowledged a batch, compaction drops its record and the releases it
+referenced become reclaimable as soon as no channel, the active
+pointer or any pin holds them.
+
 Maintenance:
 
 ```c
@@ -231,6 +303,11 @@ rrtool batch     <root> <ops-file>     # batch; lines: name<TAB>expect<TAB>targe
 rrtool compact   <root>                # compact the commit log
 rrtool snaplist  <root> [channel ...]  # snapshot channels (all if omitted)
 rrtool snapcat   <root> <channel> <path> # read one file via a snapshot
+rrtool subreg    <root> <name>         # register a distributor (idempotent)
+rrtool subread   <root> <name>         # show pending batch or "empty"
+rrtool suback    <root> <name> <seq>   # acknowledge the pending batch
+rrtool subcat    <root> <name> <channel> <path>  # read via pending view
+rrtool subs      <root>                # list subscribers and positions
 ```
 
 `rrtool batch` ops files accept blank lines and `#` comments.  Every
@@ -245,6 +322,8 @@ RR_FIXTURES=/tmp/rr-fixtures \
 LD_LIBRARY_PATH=/workspace/.la-build/.libs ./rr_tests
 RR_FIXTURES=/tmp/rr-fixtures \
 LD_LIBRARY_PATH=/workspace/.la-build/.libs ./rr_channels_tests
+RR_FIXTURES=/tmp/rr-fixtures \
+LD_LIBRARY_PATH=/workspace/.la-build/.libs ./rr_sub_tests
 python3 -I tests/test_resilience.py
 ```
 
@@ -264,8 +343,24 @@ python3 -I tests/test_resilience.py
   GC / compaction interleaving stress (240 commits); and a
   long-held snapshot against concurrent GC+compaction plus a channel
   switch.  `RR_CHAN_FILTER=<substring>` runs only matching tests.
+* `tests/rr_sub_tests.c` — 12 publish/subscribe tests: registration
+  boundaries and idempotent re-registration; in-order delivery with
+  stable publish sequence numbers, original/target ids and visible
+  clears; redelivery before acknowledgement and explicit empty
+  results; offline distributors catching up on two intermediate
+  publishes after a restart; independent positions across
+  subscribers; idempotent re-acknowledgement and rejection of
+  skipping acks; unacknowledged batches and open views pinning their
+  target releases through GC; delivery-record reclamation by
+  compaction while other subscribers lag; deterministic torn
+  publish/ack record recovery; pre-subscription (v1) state snapshot
+  adoption; and a 2-publisher / 2-subscriber / GC / compaction
+  interleaving stress.  `RR_SUB_FILTER=<substring>` runs only
+  matching tests.
 * `tests/test_resilience.py` — end-to-end CLI resilience: a
   four-process CAS storm with 160+ conflicts retried under concurrent
-  `compact`/`gc` processes; torn-frame and garbage-tail recovery; and
+  `compact`/`gc` processes; torn-frame and garbage-tail recovery;
   ten `kill -9` mid-reception runs of an 8 MiB package followed by a
-  successful later reception.
+  successful later reception; and a cross-process publish/subscribe
+  run with a `kill -9` between read and acknowledgement, a torn
+  acknowledgement record and final reclamation checks.

@@ -50,6 +50,7 @@ rr_status_name(int status)
 	case RR_E_NOT_ACCEPTED: return "RR_E_NOT_ACCEPTED";
 	case RR_E_CHANNEL: return "RR_E_CHANNEL";
 	case RR_E_LOG: return "RR_E_LOG";
+	case RR_E_SUB: return "RR_E_SUB";
 	}
 	return "RR_E_UNKNOWN";
 }
@@ -593,13 +594,16 @@ parse_rel_name(const char *name)
 #define RR_LOG_MAGIC "RR1L"
 #define RR_LOG_HDR_SIZE 24
 #define RR_STATE_MAGIC "RRST"
-#define RR_STATE_VERSION 1u
+#define RR_STATE_VERSION 2u
+#define RR_STATE_VERSION_MIN 1u
 #define RR_CHANNEL_NAME_MAX 128
 #define RR_LOG_PAYLOAD_MAX (256u * 1024u * 1024u)
 
 enum rr_log_type {
 	RR_LOG_COMMIT = 1,	/* release add / active / channel batch */
-	RR_LOG_GC = 2		/* reclamation tombstones                */
+	RR_LOG_GC = 2,		/* reclamation tombstones                */
+	RR_LOG_SUB_ADD = 3,	/* subscriber registration               */
+	RR_LOG_SUB_ACK = 4	/* subscriber batch acknowledgement      */
 };
 
 /* CRC-32 (IEEE 802.3) used to frame every log/state record. */
@@ -752,6 +756,26 @@ struct rr_chan {
 	uint64_t id;
 };
 
+/* One registered distributor and its durable delivery position. */
+struct rr_sub {
+	char *name;
+	uint64_t acked;		/* last acknowledged publish seq */
+};
+
+/* One retained delivery batch: a committed channel batch not yet
+ * acknowledged by every subscriber. */
+struct rr_batch_op {
+	char *channel;			/* owned */
+	uint64_t expect_id;
+	uint64_t target_id;
+};
+
+struct rr_batch {
+	uint64_t seq;			/* publish seq (commit-log seq) */
+	struct rr_batch_op *ops;	/* owned array */
+	size_t nops;
+};
+
 struct rr_state {
 	uint64_t seq;			/* last applied log sequence */
 	uint64_t next_id;		/* next release id to allocate */
@@ -760,6 +784,10 @@ struct rr_state {
 	size_t nrel, caprel;
 	struct rr_chan *chans;
 	size_t nch, capch;
+	struct rr_sub *subs;
+	size_t nsub, capsub;
+	struct rr_batch *batches;
+	size_t nbat, capbat;
 };
 
 static void
@@ -858,13 +886,123 @@ state_set_chan(struct rr_state *st, const char *name, uint64_t id)
 static void
 state_free(struct rr_state *st)
 {
-	size_t i;
+	size_t i, j;
 
 	for (i = 0; i < st->nch; i++)
 		free(st->chans[i].name);
 	free(st->chans);
 	free(st->rels);
+	for (i = 0; i < st->nsub; i++)
+		free(st->subs[i].name);
+	free(st->subs);
+	for (i = 0; i < st->nbat; i++) {
+		for (j = 0; j < st->batches[i].nops; j++)
+			free(st->batches[i].ops[j].channel);
+		free(st->batches[i].ops);
+	}
+	free(st->batches);
 	memset(st, 0, sizeof(*st));
+}
+
+static struct rr_sub *
+state_find_sub(const struct rr_state *st, const char *name)
+{
+	size_t i;
+
+	for (i = 0; i < st->nsub; i++)
+		if (strcmp(st->subs[i].name, name) == 0)
+			return &st->subs[i];
+	return NULL;
+}
+
+/* Register a subscriber at position `acked`; a known name is kept as
+ * is so re-registration never rewinds a live position. */
+static int
+state_add_sub(struct rr_state *st, const char *name, uint64_t acked)
+{
+	struct rr_sub *ns;
+	char *copy;
+	size_t ncap;
+
+	if (state_find_sub(st, name) != NULL)
+		return RR_OK;
+	copy = xstrdup(name);
+	if (copy == NULL)
+		return RR_E_MEMORY;
+	if (st->nsub == st->capsub) {
+		ncap = st->capsub ? st->capsub * 2 : 8;
+		ns = realloc(st->subs, ncap * sizeof(*ns));
+		if (ns == NULL) {
+			free(copy);
+			return RR_E_MEMORY;
+		}
+		st->subs = ns;
+		st->capsub = ncap;
+	}
+	st->subs[st->nsub].name = copy;
+	st->subs[st->nsub].acked = acked;
+	st->nsub++;
+	return RR_OK;
+}
+
+/* Append one retained delivery batch, taking ownership of `ops`. */
+static int
+state_append_batch(struct rr_state *st, uint64_t seq,
+    struct rr_batch_op *ops, size_t nops)
+{
+	struct rr_batch *nb;
+	size_t ncap;
+
+	if (st->nbat == st->capbat) {
+		ncap = st->capbat ? st->capbat * 2 : 8;
+		nb = realloc(st->batches, ncap * sizeof(*nb));
+		if (nb == NULL)
+			return RR_E_MEMORY;
+		st->batches = nb;
+		st->capbat = ncap;
+	}
+	st->batches[st->nbat].seq = seq;
+	st->batches[st->nbat].ops = ops;
+	st->batches[st->nbat].nops = nops;
+	st->nbat++;
+	return RR_OK;
+}
+
+/* The earliest delivery batch still unacknowledged by `acked`, or
+ * NULL when the subscriber is caught up. */
+static const struct rr_batch *
+state_pending_batch(const struct rr_state *st, uint64_t acked)
+{
+	size_t i;
+
+	for (i = 0; i < st->nbat; i++)
+		if (st->batches[i].seq > acked)
+			return &st->batches[i];
+	return NULL;
+}
+
+/* Drop delivery batches no subscriber still needs. */
+static void
+state_prune_batches(struct rr_state *st)
+{
+	uint64_t min_ack = UINT64_MAX;
+	size_t i, j, keep = 0;
+
+	for (i = 0; i < st->nsub; i++)
+		if (st->subs[i].acked < min_ack)
+			min_ack = st->subs[i].acked;
+	for (i = 0; i < st->nbat; i++) {
+		if (st->batches[i].seq > min_ack) {
+			if (keep != i)
+				st->batches[keep] = st->batches[i];
+			keep++;
+			continue;
+		}
+		for (j = 0; j < st->batches[i].nops; j++)
+			free(st->batches[i].ops[j].channel);
+		free(st->batches[i].ops);
+	}
+	st->nbat = keep;
 }
 
 /* Simple set of release ids (pin / live sets). */
@@ -1079,13 +1217,18 @@ log_frame_encode(struct rr_buf *out, uint32_t type, uint64_t seq,
 	return RR_OK;
 }
 
-/* Apply a decoded COMMIT payload to the in-memory state. */
+/* Apply a decoded COMMIT payload to the in-memory state.  Channel
+ * batches (nops > 0) are additionally retained as delivery batches
+ * keyed by the record's publish sequence number. */
 static int
-apply_commit_payload(struct rr_state *st, const uint8_t *p, size_t len)
+apply_commit_payload(struct rr_state *st, const uint8_t *p, size_t len,
+    uint64_t seq)
 {
 	size_t pos = 0;
 	uint32_t flags, nadd, nops;
 	uint32_t i;
+	struct rr_batch_op *ops = NULL;
+	int rc = RR_OK;
 
 #define RR_NEED(n) do { if (pos + (size_t)(n) > len) return RR_E_LOG; } while (0)
 
@@ -1117,33 +1260,58 @@ apply_commit_payload(struct rr_state *st, const uint8_t *p, size_t len)
 	pos += 4;
 	if (nops > 100000u)
 		return RR_E_LOG;
+	if (nops > 0) {
+		ops = calloc(nops, sizeof(*ops));
+		if (ops == NULL)
+			return RR_E_MEMORY;
+	}
 	for (i = 0; i < nops; i++) {
 		uint16_t nl;
 		char *name;
-		uint64_t target;
 
 		RR_NEED(2);
 		nl = le_get16(p + pos);
 		pos += 2;
 		RR_NEED((size_t)nl + 16);
 		name = malloc((size_t)nl + 1);
-		if (name == NULL)
-			return RR_E_MEMORY;
+		if (name == NULL) {
+			rc = RR_E_MEMORY;
+			goto fail;
+		}
 		memcpy(name, p + pos, nl);
 		name[nl] = '\0';
 		pos += nl;
-		/* expect_id is validation-only at commit time. */
+		ops[i].channel = name;
+		ops[i].expect_id = le_get64(p + pos);
 		pos += 8;
-		target = le_get64(p + pos);
+		ops[i].target_id = le_get64(p + pos);
 		pos += 8;
-		if (state_set_chan(st, name, target) != RR_OK) {
-			free(name);
-			return RR_E_MEMORY;
+	}
+	for (i = 0; i < nops; i++) {
+		if (state_set_chan(st, ops[i].channel, ops[i].target_id)
+		    != RR_OK) {
+			rc = RR_E_MEMORY;
+			goto fail;
 		}
-		free(name);
+	}
+	if (nops > 0) {
+		if (state_append_batch(st, seq, ops, nops) != RR_OK) {
+			rc = RR_E_MEMORY;
+			goto fail;
+		}
+		ops = NULL;	/* ownership moved to the batch list */
 	}
 #undef RR_NEED
 	return RR_OK;
+
+fail:
+	if (ops != NULL) {
+		uint32_t k;
+		for (k = 0; k < nops; k++)
+			free(ops[k].channel);
+		free(ops);
+	}
+	return rc;
 }
 
 static int
@@ -1165,6 +1333,91 @@ apply_gc_payload(struct rr_state *st, const uint8_t *p, size_t len)
 			return RR_E_MEMORY;
 	}
 	return RR_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/* Subscriber records: registration and batch acknowledgement.         */
+/* ------------------------------------------------------------------ */
+
+/* SUB_ADD payload: u16 name length + name bytes.  The subscriber's
+ * initial position is the sequence number of the record itself, so
+ * delivery starts at the first batch committed after registration. */
+static int
+encode_sub_add_payload(const char *name, struct rr_buf *b)
+{
+	uint16_t nl = (uint16_t)strlen(name);
+
+	if (buf_u16(b, nl) != RR_OK || buf_append(b, name, nl) != RR_OK)
+		return RR_E_MEMORY;
+	return RR_OK;
+}
+
+/* SUB_ACK payload: u16 name length + name bytes + u64 acked seq. */
+static int
+encode_sub_ack_payload(const char *name, uint64_t acked, struct rr_buf *b)
+{
+	if (encode_sub_add_payload(name, b) != RR_OK ||
+	    buf_u64(b, acked) != RR_OK)
+		return RR_E_MEMORY;
+	return RR_OK;
+}
+
+static int
+apply_sub_add_payload(struct rr_state *st, const uint8_t *p, size_t len,
+    uint64_t seq)
+{
+	uint16_t nl;
+	char *name;
+	int rc;
+
+	if (len < 2)
+		return RR_E_LOG;
+	nl = le_get16(p);
+	if (len != 2 + (size_t)nl)
+		return RR_E_LOG;
+	name = malloc((size_t)nl + 1);
+	if (name == NULL)
+		return RR_E_MEMORY;
+	memcpy(name, p + 2, nl);
+	name[nl] = '\0';
+	rc = state_add_sub(st, name, seq);
+	free(name);
+	return rc;
+}
+
+static int
+apply_sub_ack_payload(struct rr_state *st, const uint8_t *p, size_t len)
+{
+	uint16_t nl;
+	char *name;
+	uint64_t acked;
+	struct rr_sub *sub;
+	int rc = RR_OK;
+
+	if (len < 2)
+		return RR_E_LOG;
+	nl = le_get16(p);
+	if (len != 2 + (size_t)nl + 8)
+		return RR_E_LOG;
+	name = malloc((size_t)nl + 1);
+	if (name == NULL)
+		return RR_E_MEMORY;
+	memcpy(name, p + 2, nl);
+	name[nl] = '\0';
+	acked = le_get64(p + 2 + nl);
+	sub = state_find_sub(st, name);
+	/* Acks only ever move a position forward.  An ack for an unknown
+	 * subscriber cannot come from a well-formed log (the writer
+	 * checks registration first), so treat it as corruption and stop
+	 * replay like any other invalid record. */
+	if (sub != NULL) {
+		if (acked > sub->acked)
+			sub->acked = acked;
+	} else {
+		rc = RR_E_LOG;
+	}
+	free(name);
+	return rc;
 }
 
 /*
@@ -1222,9 +1475,13 @@ log_replay(const char *path, struct rr_state *st, uint64_t base_seq,
 		}
 		if (seq > base_seq) {
 			if (type == RR_LOG_COMMIT)
-				rc = apply_commit_payload(st, pay, plen);
+				rc = apply_commit_payload(st, pay, plen, seq);
 			else if (type == RR_LOG_GC)
 				rc = apply_gc_payload(st, pay, plen);
+			else if (type == RR_LOG_SUB_ADD)
+				rc = apply_sub_add_payload(st, pay, plen, seq);
+			else if (type == RR_LOG_SUB_ACK)
+				rc = apply_sub_ack_payload(st, pay, plen);
 			else
 				rc = RR_E_LOG;
 			free(pay);
@@ -1296,7 +1553,7 @@ read_file_all(const char *path, size_t *len_out)
 static int
 state_encode(const struct rr_state *st, struct rr_buf *b)
 {
-	size_t i;
+	size_t i, j;
 
 	if (buf_append(b, RR_STATE_MAGIC, 4) != RR_OK ||
 	    buf_u32(b, RR_STATE_VERSION) != RR_OK ||
@@ -1318,6 +1575,36 @@ state_encode(const struct rr_state *st, struct rr_buf *b)
 		    buf_append(b, st->chans[i].name, nl) != RR_OK ||
 		    buf_u64(b, st->chans[i].id) != RR_OK)
 			return RR_E_MEMORY;
+	}
+	/* Subscriber registry. */
+	if (buf_u32(b, (uint32_t)st->nsub) != RR_OK)
+		return RR_E_MEMORY;
+	for (i = 0; i < st->nsub; i++) {
+		uint16_t nl = (uint16_t)strlen(st->subs[i].name);
+		if (buf_u16(b, nl) != RR_OK ||
+		    buf_append(b, st->subs[i].name, nl) != RR_OK ||
+		    buf_u64(b, st->subs[i].acked) != RR_OK)
+			return RR_E_MEMORY;
+	}
+	/* Retained (not fully acknowledged) delivery batches. */
+	if (buf_u32(b, (uint32_t)st->nbat) != RR_OK)
+		return RR_E_MEMORY;
+	for (i = 0; i < st->nbat; i++) {
+		if (buf_u64(b, st->batches[i].seq) != RR_OK ||
+		    buf_u32(b, (uint32_t)st->batches[i].nops) != RR_OK)
+			return RR_E_MEMORY;
+		for (j = 0; j < st->batches[i].nops; j++) {
+			uint16_t nl =
+			    (uint16_t)strlen(st->batches[i].ops[j].channel);
+			if (buf_u16(b, nl) != RR_OK ||
+			    buf_append(b, st->batches[i].ops[j].channel, nl)
+			    != RR_OK ||
+			    buf_u64(b, st->batches[i].ops[j].expect_id)
+			    != RR_OK ||
+			    buf_u64(b, st->batches[i].ops[j].target_id)
+			    != RR_OK)
+				return RR_E_MEMORY;
+		}
 	}
 	return RR_OK;
 }
@@ -1394,7 +1681,7 @@ state_read_file(const char *path, struct rr_state *st)
 	pos = 4;
 	version = le_get32(buf + pos);
 	pos += 4;
-	if (version != RR_STATE_VERSION)
+	if (version < RR_STATE_VERSION_MIN || version > RR_STATE_VERSION)
 		goto bad;
 	st->seq = le_get64(buf + pos);
 	pos += 8;
@@ -1440,6 +1727,100 @@ state_read_file(const char *path, struct rr_state *st)
 			goto mem;
 		}
 		free(name);
+	}
+	if (version >= 2) {
+		uint32_t nsub, nbat;
+
+		/* Subscriber registry. */
+		if (pos + 4 > len)
+			goto bad;
+		nsub = le_get32(buf + pos);
+		pos += 4;
+		if (nsub > 100000u)
+			goto bad;
+		for (i = 0; i < nsub; i++) {
+			uint16_t nl;
+			char *name;
+			uint64_t acked;
+			if (pos + 2 > len)
+				goto bad;
+			nl = le_get16(buf + pos);
+			pos += 2;
+			if (pos + (size_t)nl + 8 > len)
+				goto bad;
+			name = malloc((size_t)nl + 1);
+			if (name == NULL)
+				goto mem;
+			memcpy(name, buf + pos, nl);
+			name[nl] = '\0';
+			pos += nl;
+			acked = le_get64(buf + pos);
+			pos += 8;
+			if (state_add_sub(st, name, acked) != RR_OK) {
+				free(name);
+				goto mem;
+			}
+			free(name);
+		}
+		/* Retained delivery batches. */
+		if (pos + 4 > len)
+			goto bad;
+		nbat = le_get32(buf + pos);
+		pos += 4;
+		if (nbat > 1000000u)
+			goto bad;
+		for (i = 0; i < nbat; i++) {
+			uint64_t seq;
+			uint32_t nops, k;
+			struct rr_batch_op *ops;
+
+			if (pos + 12 > len)
+				goto bad;
+			seq = le_get64(buf + pos);
+			pos += 8;
+			nops = le_get32(buf + pos);
+			pos += 4;
+			if (nops > 100000u)
+				goto bad;
+			ops = calloc(nops ? nops : 1, sizeof(*ops));
+			if (ops == NULL)
+				goto mem;
+			for (k = 0; k < nops; k++) {
+				uint16_t nl;
+				char *name;
+				if (pos + 2 > len)
+					goto bad_ops;
+				nl = le_get16(buf + pos);
+				pos += 2;
+				if (pos + (size_t)nl + 16 > len)
+					goto bad_ops;
+				name = malloc((size_t)nl + 1);
+				if (name == NULL) {
+					free(ops);
+					goto mem;
+				}
+				memcpy(name, buf + pos, nl);
+				name[nl] = '\0';
+				pos += nl;
+				ops[k].channel = name;
+				ops[k].expect_id = le_get64(buf + pos);
+				pos += 8;
+				ops[k].target_id = le_get64(buf + pos);
+				pos += 8;
+			}
+			if (state_append_batch(st, seq, ops, nops) != RR_OK) {
+				for (k = 0; k < nops; k++)
+					free(ops[k].channel);
+				free(ops);
+				goto mem;
+			}
+			continue;
+		bad_ops:
+			for (k = 0; k < nops; k++)
+				free(ops[k].channel);
+			free(ops);
+			goto bad;
+		}
 	}
 	if (pos + 4 != len)
 		goto bad;
@@ -2340,6 +2721,11 @@ rr_receiver_compact(struct rr_receiver *rcv, struct rr_error *err)
 	state_init(&st);
 	store_load(rcv, &st, &good_end, NULL, err);
 
+	/* Delivery batches every registered subscriber has acknowledged
+	 * are dropped from the snapshot, so their records are actually
+	 * freed even when other subscribers lag at later batches. */
+	state_prune_batches(&st);
+
 	/* Install the compacted snapshot first; the log reset below is
 	 * safe because every record it contains is represented in st. */
 	rc = state_write_atomic(rcv, &st, err);
@@ -2737,6 +3123,630 @@ rr_snapshot_read_all(struct rr_snapshot *snap, const char *channel,
 		return RR_E_BAD_USAGE;
 	}
 	return rr_reader_read_all(c->reader, path, out_data, out_size, err);
+}
+
+/* ------------------------------------------------------------------ */
+/* Durable publish/subscribe delivery for downstream distributors.     */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Append one framed record of `type` to the commit log and fsync it,
+ * first dropping any torn tail left by a crashed writer.  On success
+ * st->seq advances to the new record's sequence number.
+ */
+static int
+store_append_record(struct rr_receiver *rcv, struct rr_state *st,
+    off_t good_end, uint32_t type, const uint8_t *payload, size_t plen,
+    struct rr_error *err)
+{
+	struct rr_buf frame = {0};
+	uint64_t seq = st->seq + 1;
+	int lfd, rc = RR_OK;
+
+	if (log_frame_encode(&frame, type, seq, payload, plen) != RR_OK) {
+		err_set(err, RR_E_MEMORY, NULL, -1, "out of memory");
+		return RR_E_MEMORY;
+	}
+	lfd = open(rcv->log_path, O_RDWR | O_CREAT, 0600);
+	if (lfd < 0) {
+		free(frame.p);
+		err_set(err, RR_E_IO, rcv->log_path, -1,
+		    "cannot open commit log: %s", strerror(errno));
+		return RR_E_IO;
+	}
+	if (ftruncate(lfd, (off_t)good_end) != 0 ||
+	    lseek(lfd, (off_t)good_end, SEEK_SET) == (off_t)-1 ||
+	    write_all_fd(lfd, frame.p, frame.len) != RR_OK ||
+	    fsync(lfd) != 0) {
+		int e = errno;
+		close(lfd);
+		free(frame.p);
+		err_set(err, RR_E_IO, rcv->log_path, -1,
+		    "cannot append record to commit log: %s", strerror(e));
+		return RR_E_IO;
+	}
+	close(lfd);
+	free(frame.p);
+	st->seq = seq;
+	return rc;
+}
+
+int
+rr_sub_register(struct rr_receiver *rcv, const char *name,
+    struct rr_error *err)
+{
+	struct rr_state st;
+	struct rr_buf payload = {0};
+	off_t good_end = 0;
+	int lk = -1;
+	int rc = RR_OK;
+
+	err_clear(err);
+	if (rcv == NULL || !channel_name_valid(name)) {
+		err_set(err, RR_E_CHANNEL, name, -1,
+		    "invalid subscriber name");
+		return RR_E_CHANNEL;
+	}
+	pthread_mutex_lock(&rcv->lock);
+	lk = rr_lock_acquire(rcv->lock_path, LOCK_EX);
+	if (lk < 0) {
+		pthread_mutex_unlock(&rcv->lock);
+		err_set(err, RR_E_IO, rcv->lock_path, -1,
+		    "cannot acquire store lock: %s", strerror(errno));
+		return RR_E_IO;
+	}
+	state_init(&st);
+	store_load(rcv, &st, &good_end, NULL, err);
+
+	/* Reconnecting with a known name must not rewind its position. */
+	if (state_find_sub(&st, name) != NULL)
+		goto out;
+
+	if (encode_sub_add_payload(name, &payload) != RR_OK) {
+		err_set(err, RR_E_MEMORY, NULL, -1, "out of memory");
+		rc = RR_E_MEMORY;
+		goto out;
+	}
+	rc = store_append_record(rcv, &st, good_end, RR_LOG_SUB_ADD,
+	    payload.p, payload.len, err);
+	if (rc != RR_OK)
+		goto out;
+	/* The record is durable: the subscription starts at its seq. */
+	if (state_add_sub(&st, name, st.seq) != RR_OK) {
+		err_set(err, RR_E_MEMORY, NULL, -1, "out of memory");
+		rc = RR_E_MEMORY;
+		goto out;
+	}
+	rcv_cache_sync_locked(rcv, &st);
+
+out:
+	free(payload.p);
+	state_free(&st);
+	rr_lock_release(lk);
+	pthread_mutex_unlock(&rcv->lock);
+	return rc;
+}
+
+int
+rr_sub_ack(struct rr_receiver *rcv, const char *name, uint64_t publish_seq,
+    struct rr_error *err)
+{
+	struct rr_state st;
+	struct rr_buf payload = {0};
+	struct rr_sub *sub;
+	const struct rr_batch *pending;
+	off_t good_end = 0;
+	int lk = -1;
+	int rc = RR_OK;
+
+	err_clear(err);
+	if (rcv == NULL || !channel_name_valid(name)) {
+		err_set(err, RR_E_CHANNEL, name, -1,
+		    "invalid subscriber name");
+		return RR_E_CHANNEL;
+	}
+	pthread_mutex_lock(&rcv->lock);
+	lk = rr_lock_acquire(rcv->lock_path, LOCK_EX);
+	if (lk < 0) {
+		pthread_mutex_unlock(&rcv->lock);
+		err_set(err, RR_E_IO, rcv->lock_path, -1,
+		    "cannot acquire store lock: %s", strerror(errno));
+		return RR_E_IO;
+	}
+	state_init(&st);
+	store_load(rcv, &st, &good_end, NULL, err);
+
+	sub = state_find_sub(&st, name);
+	if (sub == NULL) {
+		err_set(err, RR_E_SUB, name, -1,
+		    "subscriber '%s' is not registered", name);
+		rc = RR_E_SUB;
+		goto out;
+	}
+	if (publish_seq <= sub->acked) {
+		/* Retransmission of an already successful acknowledgement:
+		 * report success without moving anything. */
+		rc = RR_OK;
+		goto out;
+	}
+	pending = state_pending_batch(&st, sub->acked);
+	if (pending == NULL || pending->seq != publish_seq) {
+		if (pending != NULL)
+			err_set(err, RR_E_CONFLICT, name, -1,
+			    "ack for publish %llu skips pending batch %llu; "
+			    "confirm the pending batch first",
+			    (unsigned long long)publish_seq,
+			    (unsigned long long)pending->seq);
+		else
+			err_set(err, RR_E_CONFLICT, name, -1,
+			    "ack for publish %llu but no batch is pending",
+			    (unsigned long long)publish_seq);
+		rc = RR_E_CONFLICT;
+		goto out;
+	}
+
+	if (encode_sub_ack_payload(name, publish_seq, &payload) != RR_OK) {
+		err_set(err, RR_E_MEMORY, NULL, -1, "out of memory");
+		rc = RR_E_MEMORY;
+		goto out;
+	}
+	rc = store_append_record(rcv, &st, good_end, RR_LOG_SUB_ACK,
+	    payload.p, payload.len, err);
+	if (rc != RR_OK)
+		goto out;
+	/* Durable: advance only this subscriber's position. */
+	sub->acked = publish_seq;
+	rcv_cache_sync_locked(rcv, &st);
+
+out:
+	free(payload.p);
+	state_free(&st);
+	rr_lock_release(lk);
+	pthread_mutex_unlock(&rcv->lock);
+	return rc;
+}
+
+int
+rr_sub_cursor(struct rr_receiver *rcv, const char *name, uint64_t *out_seq,
+    struct rr_error *err)
+{
+	struct rr_state st;
+	struct rr_sub *sub;
+	int rc = RR_OK;
+
+	err_clear(err);
+	if (out_seq == NULL) {
+		err_set(err, RR_E_BAD_USAGE, NULL, -1, "null output pointer");
+		return RR_E_BAD_USAGE;
+	}
+	*out_seq = 0;
+	if (rcv == NULL || !channel_name_valid(name)) {
+		err_set(err, RR_E_CHANNEL, name, -1,
+		    "invalid subscriber name");
+		return RR_E_CHANNEL;
+	}
+	state_init(&st);
+	store_load(rcv, &st, NULL, NULL, err);
+	sub = state_find_sub(&st, name);
+	if (sub == NULL) {
+		err_set(err, RR_E_SUB, name, -1,
+		    "subscriber '%s' is not registered", name);
+		rc = RR_E_SUB;
+	} else {
+		*out_seq = sub->acked;
+	}
+	state_free(&st);
+	return rc;
+}
+
+static int
+sub_name_cmp(const void *a, const void *b)
+{
+	const struct rr_sub *const *sa = a;
+	const struct rr_sub *const *sb = b;
+
+	return strcmp((*sa)->name, (*sb)->name);
+}
+
+int
+rr_sub_list(struct rr_receiver *rcv, char ***out_names,
+    uint64_t **out_cursors, size_t *out_count, struct rr_error *err)
+{
+	struct rr_state st;
+	struct rr_sub **sorted = NULL;
+	char **names = NULL;
+	uint64_t *cursors = NULL;
+	size_t i, n;
+
+	err_clear(err);
+	if (out_names == NULL || out_cursors == NULL || out_count == NULL) {
+		err_set(err, RR_E_BAD_USAGE, NULL, -1, "null output pointer");
+		return RR_E_BAD_USAGE;
+	}
+	*out_names = NULL;
+	*out_cursors = NULL;
+	*out_count = 0;
+	if (rcv == NULL) {
+		err_set(err, RR_E_BAD_USAGE, NULL, -1, "null receiver");
+		return RR_E_BAD_USAGE;
+	}
+	state_init(&st);
+	store_load(rcv, &st, NULL, NULL, err);
+	n = st.nsub;
+	if (n > 0) {
+		sorted = malloc(n * sizeof(*sorted));
+		names = calloc(n, sizeof(*names));
+		cursors = malloc(n * sizeof(*cursors));
+		if (sorted == NULL || names == NULL || cursors == NULL) {
+			free(sorted);
+			free(names);
+			free(cursors);
+			state_free(&st);
+			err_set(err, RR_E_MEMORY, NULL, -1, "out of memory");
+			return RR_E_MEMORY;
+		}
+		for (i = 0; i < n; i++)
+			sorted[i] = &st.subs[i];
+		qsort(sorted, n, sizeof(*sorted), sub_name_cmp);
+		for (i = 0; i < n; i++) {
+			names[i] = xstrdup(sorted[i]->name);
+			if (names[i] == NULL) {
+				size_t k;
+				for (k = 0; k < i; k++)
+					free(names[k]);
+				free(names);
+				free(cursors);
+				free(sorted);
+				state_free(&st);
+				err_set(err, RR_E_MEMORY, NULL, -1,
+				    "out of memory");
+				return RR_E_MEMORY;
+			}
+			cursors[i] = sorted[i]->acked;
+		}
+	}
+	free(sorted);
+	state_free(&st);
+	*out_names = names;
+	*out_cursors = cursors;
+	*out_count = n;
+	return RR_OK;
+}
+
+void
+rr_sub_list_free(char **names, uint64_t *cursors, size_t count)
+{
+	size_t i;
+
+	if (names != NULL) {
+		for (i = 0; i < count; i++)
+			free(names[i]);
+		free(names);
+	}
+	free(cursors);
+}
+
+/* ------------------------------------------------------------------ */
+/* Batch views.                                                        */
+/* ------------------------------------------------------------------ */
+
+struct rr_subview_op {
+	char *channel;
+	uint64_t expect_id;
+	uint64_t target_id;
+	struct rr_reader *reader;	/* NULL when the op clears the channel */
+};
+
+struct rr_subview {
+	struct rr_receiver *rcv;
+	uint64_t seq;
+	char *pin_dir;
+	struct rr_subview_op *ops;
+	size_t nops;
+};
+
+static void
+subview_free(struct rr_subview *view)
+{
+	size_t i;
+
+	if (view == NULL)
+		return;
+	if (view->ops != NULL) {
+		for (i = 0; i < view->nops; i++) {
+			if (view->ops[i].reader != NULL)
+				rr_reader_close(view->ops[i].reader);
+			free(view->ops[i].channel);
+		}
+		free(view->ops);
+	}
+	if (view->pin_dir != NULL) {
+		remove_tree(view->pin_dir);
+		free(view->pin_dir);
+	}
+	free(view);
+}
+
+void
+rr_subview_close(struct rr_subview *view)
+{
+	subview_free(view);
+}
+
+int
+rr_sub_read(struct rr_receiver *rcv, const char *name,
+    struct rr_subview **out_view, struct rr_error *err)
+{
+	struct rr_state st;
+	struct rr_subview *view = NULL;
+	const struct rr_batch *pending;
+	struct rr_sub *sub;
+	off_t good_end = 0;
+	int lk = -1;
+	char *pin_template = NULL;
+	char *pin_dir;
+	size_t i;
+	int rc = RR_OK;
+
+	err_clear(err);
+	if (out_view == NULL) {
+		err_set(err, RR_E_BAD_USAGE, NULL, -1, "null output pointer");
+		return RR_E_BAD_USAGE;
+	}
+	*out_view = NULL;
+	if (rcv == NULL || !channel_name_valid(name)) {
+		err_set(err, RR_E_CHANNEL, name, -1,
+		    "invalid subscriber name");
+		return RR_E_CHANNEL;
+	}
+
+	/*
+	 * Phase 1: resolve the pending batch and create durable pins for
+	 * its target releases in one critical section with commit/GC, so
+	 * the releases cannot be reclaimed between the delivery decision
+	 * and the pins becoming visible to other handles and processes.
+	 */
+	lk = rr_lock_acquire(rcv->lock_path, LOCK_EX);
+	if (lk < 0) {
+		err_set(err, RR_E_IO, rcv->lock_path, -1,
+		    "cannot acquire store lock: %s", strerror(errno));
+		return RR_E_IO;
+	}
+	state_init(&st);
+	store_load(rcv, &st, &good_end, NULL, err);
+	sub = state_find_sub(&st, name);
+	if (sub == NULL) {
+		err_set(err, RR_E_SUB, name, -1,
+		    "subscriber '%s' is not registered", name);
+		rc = RR_E_SUB;
+		goto out_locked;
+	}
+	pending = state_pending_batch(&st, sub->acked);
+	if (pending == NULL) {
+		/* Explicit empty result: nothing to deliver. */
+		goto out_locked;
+	}
+
+	view = calloc(1, sizeof(*view));
+	if (view == NULL) {
+		err_set(err, RR_E_MEMORY, NULL, -1, "out of memory");
+		rc = RR_E_MEMORY;
+		goto out_locked;
+	}
+	view->rcv = rcv;
+	view->seq = pending->seq;
+	view->nops = pending->nops;
+	view->ops = calloc(pending->nops, sizeof(*view->ops));
+	if (view->ops == NULL) {
+		err_set(err, RR_E_MEMORY, NULL, -1, "out of memory");
+		rc = RR_E_MEMORY;
+		goto out_locked;
+	}
+	pin_template = malloc(strlen(rcv->pins_dir) + 16);
+	if (pin_template == NULL) {
+		err_set(err, RR_E_MEMORY, NULL, -1, "out of memory");
+		rc = RR_E_MEMORY;
+		goto out_locked;
+	}
+	snprintf(pin_template, strlen(rcv->pins_dir) + 16,
+	    "%s/subv-XXXXXX", rcv->pins_dir);
+	pin_dir = mkdtemp(pin_template);
+	if (pin_dir == NULL) {
+		err_set(err, RR_E_IO, rcv->pins_dir, -1,
+		    "cannot create batch view pin dir: %s", strerror(errno));
+		rc = RR_E_IO;
+		goto out_locked;
+	}
+	view->pin_dir = xstrdup(pin_dir);
+	if (view->pin_dir == NULL) {
+		remove_tree(pin_dir);
+		err_set(err, RR_E_MEMORY, NULL, -1, "out of memory");
+		rc = RR_E_MEMORY;
+		goto out_locked;
+	}
+	for (i = 0; i < pending->nops; i++) {
+		view->ops[i].channel = xstrdup(pending->ops[i].channel);
+		if (view->ops[i].channel == NULL) {
+			err_set(err, RR_E_MEMORY, NULL, -1, "out of memory");
+			rc = RR_E_MEMORY;
+			goto out_locked;
+		}
+		view->ops[i].expect_id = pending->ops[i].expect_id;
+		view->ops[i].target_id = pending->ops[i].target_id;
+		if (pending->ops[i].target_id != 0) {
+			char idname[32];
+			char *fpath;
+			int fd;
+
+			snprintf(idname, sizeof(idname), "%llu",
+			    (unsigned long long)pending->ops[i].target_id);
+			fpath = join_path(view->pin_dir, idname);
+			if (fpath == NULL) {
+				err_set(err, RR_E_MEMORY, NULL, -1,
+				    "out of memory");
+				rc = RR_E_MEMORY;
+				goto out_locked;
+			}
+			fd = open(fpath, O_WRONLY | O_CREAT | O_EXCL, 0600);
+			if (fd >= 0)
+				close(fd);
+			else if (errno != EEXIST) {	/* shared target */
+				int e = errno;
+				free(fpath);
+				err_set(err, RR_E_IO, view->pin_dir, -1,
+				    "cannot create batch view pin: %s",
+				    strerror(e));
+				rc = RR_E_IO;
+				goto out_locked;
+			}
+			free(fpath);
+		}
+	}
+	fsync_path_dir(rcv->pins_dir);
+
+out_locked:
+	rr_lock_release(lk);
+	free(pin_template);
+	if (rc == RR_OK) {
+		pthread_mutex_lock(&rcv->lock);
+		rcv_cache_sync_locked(rcv, &st);
+		pthread_mutex_unlock(&rcv->lock);
+	}
+	state_free(&st);
+	if (rc != RR_OK) {
+		subview_free(view);
+		return rc;
+	}
+	if (view == NULL)
+		return RR_OK;		/* empty result */
+
+	/* Phase 2: open the manifest-backed readers for the targets. */
+	for (i = 0; i < view->nops; i++) {
+		struct rr_error le;
+
+		if (view->ops[i].target_id == 0)
+			continue;
+		memset(&le, 0, sizeof(le));
+		view->ops[i].reader =
+		    reader_open(rcv, view->ops[i].target_id, &le);
+		if (view->ops[i].reader == NULL) {
+			int code = le.code ? le.code : RR_E_IO;
+			err_set(err, code, view->ops[i].channel, -1,
+			    "batch view channel '%s': %s",
+			    view->ops[i].channel,
+			    le.message[0] ? le.message : "cannot open release");
+			subview_free(view);
+			return code;
+		}
+	}
+	*out_view = view;
+	return RR_OK;
+}
+
+uint64_t
+rr_subview_seq(const struct rr_subview *view)
+{
+	return view == NULL ? 0 : view->seq;
+}
+
+size_t
+rr_subview_op_count(const struct rr_subview *view)
+{
+	return view == NULL ? 0 : view->nops;
+}
+
+const char *
+rr_subview_op_channel(const struct rr_subview *view, size_t index)
+{
+	if (view == NULL || index >= view->nops)
+		return NULL;
+	return view->ops[index].channel;
+}
+
+uint64_t
+rr_subview_op_expect(const struct rr_subview *view, size_t index)
+{
+	if (view == NULL || index >= view->nops)
+		return 0;
+	return view->ops[index].expect_id;
+}
+
+uint64_t
+rr_subview_op_target(const struct rr_subview *view, size_t index)
+{
+	if (view == NULL || index >= view->nops)
+		return 0;
+	return view->ops[index].target_id;
+}
+
+static const struct rr_subview_op *
+subview_find_op(const struct rr_subview *view, const char *channel)
+{
+	size_t i;
+
+	if (view == NULL || channel == NULL)
+		return NULL;
+	for (i = 0; i < view->nops; i++)
+		if (strcmp(view->ops[i].channel, channel) == 0)
+			return &view->ops[i];
+	return NULL;
+}
+
+struct rr_reader *
+rr_subview_reader(struct rr_subview *view, const char *channel)
+{
+	const struct rr_subview_op *op = subview_find_op(view, channel);
+
+	return op != NULL ? op->reader : NULL;
+}
+
+FILE *
+rr_subview_open_file(struct rr_subview *view, const char *channel,
+    const char *path, struct rr_error *err)
+{
+	const struct rr_subview_op *op;
+
+	err_clear(err);
+	op = subview_find_op(view, channel);
+	if (op == NULL) {
+		err_set(err, RR_E_CHANNEL, channel, -1,
+		    "channel '%s' is not part of this batch view", channel);
+		return NULL;
+	}
+	if (op->reader == NULL) {
+		err_set(err, RR_E_BAD_USAGE, channel, -1,
+		    "channel '%s' was cleared by this batch", channel);
+		return NULL;
+	}
+	return rr_reader_open_file(op->reader, path, err);
+}
+
+int
+rr_subview_read_all(struct rr_subview *view, const char *channel,
+    const char *path, void **out_data, size_t *out_size,
+    struct rr_error *err)
+{
+	const struct rr_subview_op *op;
+
+	err_clear(err);
+	if (out_data == NULL || out_size == NULL) {
+		err_set(err, RR_E_BAD_USAGE, path, -1, "null output");
+		return RR_E_BAD_USAGE;
+	}
+	*out_data = NULL;
+	*out_size = 0;
+	op = subview_find_op(view, channel);
+	if (op == NULL) {
+		err_set(err, RR_E_CHANNEL, channel, -1,
+		    "channel '%s' is not part of this batch view", channel);
+		return RR_E_CHANNEL;
+	}
+	if (op->reader == NULL) {
+		err_set(err, RR_E_BAD_USAGE, channel, -1,
+		    "channel '%s' was cleared by this batch", channel);
+		return RR_E_BAD_USAGE;
+	}
+	return rr_reader_read_all(op->reader, path, out_data, out_size, err);
 }
 
 /*
@@ -3662,6 +4672,27 @@ rr_receiver_gc(struct rr_receiver *rcv, struct rr_error *err)
 	for (i = 0; i < rcv->release_count; i++)
 		if (rcv->releases[i].refs != 0)
 			(void)idset_add(&live, rcv->releases[i].id);
+
+	/* ... or when a delivery batch some subscriber has not yet
+	 * acknowledged targets it: unacknowledged batches must keep
+	 * their target packages readable. */
+	{
+		size_t bi, oi, si;
+		for (bi = 0; bi < st.nbat; bi++) {
+			int needed = 0;
+			for (si = 0; si < st.nsub; si++)
+				if (st.batches[bi].seq > st.subs[si].acked) {
+					needed = 1;
+					break;
+				}
+			if (!needed)
+				continue;
+			for (oi = 0; oi < st.batches[bi].nops; oi++)
+				if (st.batches[bi].ops[oi].target_id != 0)
+					(void)idset_add(&live,
+					    st.batches[bi].ops[oi].target_id);
+		}
+	}
 
 	for (i = 0; i < st.nrel; i++) {
 		if (!st.rels[i].tomb && !idset_has(&live, st.rels[i].id))
