@@ -10,6 +10,10 @@ LA_PREFIX="${LA_PREFIX:-$(cd ../.la-build && pwd)}"
 
 python3 -I tests/make_fixtures.py "$FIXTURES" >/dev/null
 make CC="$CC" all
-RR_FIXTURES="$FIXTURES" \
-LD_LIBRARY_PATH="$LA_PREFIX/.libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-    ./rr_tests
+
+export RR_FIXTURES="$FIXTURES"
+export LD_LIBRARY_PATH="$LA_PREFIX/.libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+
+./rr_tests
+./rr_channels_tests
+python3 -I tests/test_resilience.py

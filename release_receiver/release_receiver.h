@@ -57,7 +57,11 @@ enum rr_status {
 	RR_E_BAD_ENTRY = -9,    /* unsupported entry (dir/symlink...) */
 	RR_E_MANIFEST = -10,    /* path/length/digest mismatch        */
 	RR_E_INCOMPLETE = -11,  /* finalize() called before finish()  */
-	RR_E_LIBARCHIVE = -12   /* unexpected libarchive failure      */
+	RR_E_LIBARCHIVE = -12,  /* unexpected libarchive failure      */
+	RR_E_CONFLICT = -13,    /* batch CAS: expected state mismatch */
+	RR_E_NOT_ACCEPTED = -14,/* target is not a usable accepted release */
+	RR_E_CHANNEL = -15,     /* invalid / unknown channel          */
+	RR_E_LOG = -16          /* commit log / recovery failure      */
 };
 
 /* Human-readable name of a status code (never NULL). */
@@ -264,6 +268,198 @@ FILE *rr_reader_open_file(struct rr_reader *reader, const char *path,
  */
 int rr_reader_read_all(struct rr_reader *reader, const char *path,
     void **out_data, size_t *out_size, struct rr_error *err);
+
+/* ------------------------------------------------------------------ */
+/* Named release channels and atomic batch transactions.              */
+/* ------------------------------------------------------------------ */
+
+/*
+ * A named channel (for example "test", "staging" or "production") is a
+ * durable pointer to one accepted release id, or absent when cleared.
+ *
+ * A batch transaction is a group of compare-and-swap operations, one
+ * per channel:
+ *
+ *   expect_id : the release the channel must currently point at; 0 means
+ *               the channel must currently be absent (creating it);
+ *   target_id : the release the channel should point at after commit;
+ *               0 clears the channel.
+ *
+ * The whole batch commits only if every expectation matches the latest
+ * committed state AND every non-zero target names a release that is
+ * still present and accepted.  Any failure rejects the entire batch and
+ * leaves the channel map untouched.  Concurrent batches (including from
+ * separate processes opening the same root) are serialized by an
+ * on-disk lock and the check runs against the freshest committed state,
+ * so competing transactions obey the same rule: exactly one of two
+ * conflicting batches wins.
+ *
+ * Every committed batch is appended as one framed, checksummed record to
+ * the persistent commit log; the log is the source of truth recovered
+ * after a crash.  A torn tail from a partial write is ignored, so an
+ * incompletely written final transaction never takes effect.
+ */
+struct rr_channel_op {
+	const char *channel;	/* channel name (NUL-terminated)        */
+	uint64_t expect_id;	/* expected current id; 0 = absent     */
+	uint64_t target_id;	/* desired id; 0 = clear channel         */
+};
+
+/*
+ * Commit one batch of channel CAS operations atomically.  On success
+ * *txn_seq (when non-NULL) receives the commit-log sequence number of
+ * the batch.  Returns RR_OK or a negative rr_status code; on rejection
+ * err->code is RR_E_CONFLICT (expectation mismatch),
+ * RR_E_NOT_ACCEPTED (bad/gone target) or RR_E_BAD_USAGE (bad arguments).
+ */
+int rr_channel_commit(struct rr_receiver *rcv,
+    const struct rr_channel_op *ops, size_t nops,
+    uint64_t *txn_seq, struct rr_error *err);
+
+/* Convenience wrapper for a single channel CAS. */
+int rr_channel_set(struct rr_receiver *rcv, const char *channel,
+    uint64_t expect_id, uint64_t target_id, struct rr_error *err);
+
+/*
+ * Transaction builder for callers that prefer to accumulate operations
+ * before committing.  The handle is consumed by rr_txn_commit() or
+ * rr_txn_abort(); it must not be used afterwards.
+ */
+struct rr_txn *rr_txn_begin(struct rr_receiver *rcv, struct rr_error *err);
+int rr_txn_add(struct rr_txn *txn, const char *channel,
+    uint64_t expect_id, uint64_t target_id, struct rr_error *err);
+int rr_txn_commit(struct rr_txn *txn, uint64_t *txn_seq,
+    struct rr_error *err);
+void rr_txn_abort(struct rr_txn *txn);
+
+/*
+ * Current durable target of one channel; 0 when the channel is absent or
+ * the receiver cannot read the log.  A channel name is limited to 128
+ * bytes and must not contain '/', NUL or control characters.
+ */
+uint64_t rr_channel_get(struct rr_receiver *rcv, const char *channel);
+
+/*
+ * Snapshot of the whole channel map.  On success *out_names and
+ * *out_ids are freshly malloc'd arrays (names are individually
+ * strdup'd) with *out_count entries, sorted by channel name.  The
+ * caller frees every name, both arrays with rr_channel_list_free().
+ */
+int rr_channel_list(struct rr_receiver *rcv,
+    char ***out_names, uint64_t **out_ids, size_t *out_count,
+    struct rr_error *err);
+void rr_channel_list_free(char **names, uint64_t *ids, size_t count);
+
+/*
+ * Open an ordinary pinned reader on the release currently targeted by
+ * one channel (RR_E_CHANNEL / RR_E_BAD_USAGE when absent).  The reader
+ * pins the release against garbage collection exactly like
+ * rr_reader_open_active() / rr_reader_open_id().
+ */
+struct rr_reader *rr_reader_open_channel(struct rr_receiver *rcv,
+    const char *channel, struct rr_error *err);
+
+/* ------------------------------------------------------------------ */
+/* Multi-channel read snapshots.                                      */
+/* ------------------------------------------------------------------ */
+
+/*
+ * A read snapshot captures a consistent mapping of several named
+ * channels at open time and pins every release they reference.  Until
+ * rr_snapshot_close() the channel ids reported and every file read
+ * through the snapshot stay identical, even if other callers switch or
+ * clear channels, compact the log or reclaim the releases in between.
+ *
+ * Channels in the list that are absent at open are captured with id 0;
+ * reading them fails with RR_E_BAD_USAGE.  Duplicate names are
+ * deduplicated.  The snapshot keeps durable on-disk pin markers so
+ * garbage collection running in another thread, handle or process on
+ * the same root cannot remove a pinned release.
+ */
+struct rr_snapshot *rr_snapshot_open(struct rr_receiver *rcv,
+    const char *const *channels, size_t nchannels,
+    struct rr_error *err);
+
+/* Open a snapshot over every channel currently present. */
+struct rr_snapshot *rr_snapshot_open_all(struct rr_receiver *rcv,
+    struct rr_error *err);
+
+void rr_snapshot_close(struct rr_snapshot *snap);
+
+/* Number of channels captured (the requested list, deduplicated). */
+size_t rr_snapshot_channel_count(const struct rr_snapshot *snap);
+
+/* Name of captured channel at index i (open/list order). */
+const char *rr_snapshot_channel_name(const struct rr_snapshot *snap,
+    size_t index);
+
+/* Captured release id for a channel; 0 if absent at snapshot open. */
+uint64_t rr_snapshot_channel_id(const struct rr_snapshot *snap,
+    const char *channel);
+
+/*
+ * Borrow the underlying pinned reader for one captured channel (NULL if
+ * the channel was absent or the name is unknown).  The returned pointer
+ * is owned by the snapshot and remains valid until rr_snapshot_close();
+ * use the normal rr_reader_* file/manifest calls on it.
+ */
+struct rr_reader *rr_snapshot_reader(struct rr_snapshot *snap,
+    const char *channel);
+
+/* Per-channel manifest enumeration (same semantics as rr_reader_*). */
+size_t rr_snapshot_file_count(const struct rr_snapshot *snap,
+    const char *channel);
+const char *rr_snapshot_file_path(const struct rr_snapshot *snap,
+    const char *channel, size_t index);
+uint64_t rr_snapshot_file_size(const struct rr_snapshot *snap,
+    const char *channel, size_t index);
+const struct rr_manifest *rr_snapshot_manifest(const struct rr_snapshot *snap,
+    const char *channel);
+
+/* Open/read one complete file of one channel's captured release. */
+FILE *rr_snapshot_open_file(struct rr_snapshot *snap, const char *channel,
+    const char *path, struct rr_error *err);
+int rr_snapshot_read_all(struct rr_snapshot *snap, const char *channel,
+    const char *path, void **out_data, size_t *out_size,
+    struct rr_error *err);
+
+/* ------------------------------------------------------------------ */
+/* Log compaction and maintenance.                                    */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Compact the persistent commit log: atomically write a state snapshot
+ * containing the current channel map, release registry (including
+ * reclamation tombstones) and legacy active pointer, then reset the
+ * active log so the already-committed historical records and their
+ * bytes are actually reclaimed.  Concurrent commits, snapshots and GC
+ * may run meanwhile; the operation takes the same cross-process lock
+ * and is safe to call from a background maintenance thread.  It never
+ * removes release content (use rr_receiver_gc() for that).
+ */
+int rr_receiver_compact(struct rr_receiver *rcv, struct rr_error *err);
+
+/*
+ * Last committed log sequence number known to this receiver handle
+ * (refreshed by commits on this handle and by explicit reads).
+ */
+uint64_t rr_receiver_txn_seq(const struct rr_receiver *rcv);
+
+/* ------------------------------------------------------------------ */
+/* Alternative naming aliases (same semantics as the primary API).    */
+/* ------------------------------------------------------------------ */
+
+int rr_channel_batch_commit(struct rr_receiver *rcv,
+    const struct rr_channel_op *ops, size_t nops,
+    uint64_t *txn_seq, struct rr_error *err);
+
+struct rr_snapshot *rr_snapshot_open_channels(struct rr_receiver *rcv,
+    const char *const *channels, size_t nchannels, struct rr_error *err);
+struct rr_snapshot *rr_snapshot_open_all_channels(struct rr_receiver *rcv,
+    struct rr_error *err);
+struct rr_reader *rr_snapshot_get_reader(struct rr_snapshot *snap,
+    const char *channel);
+int rr_receiver_compact_log(struct rr_receiver *rcv, struct rr_error *err);
 
 #ifdef __cplusplus
 }

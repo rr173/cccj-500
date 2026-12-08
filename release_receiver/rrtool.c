@@ -16,7 +16,28 @@
  *       Stream one verified file of the active release to stdout.
  *
  *   rrtool gc        <root>
- *       Remove unreferenced releases other than the active one.
+ *       Remove unreferenced old releases.
+ *
+ *   rrtool channels  <root>
+ *       List named channels and the release each points at.
+ *
+ *   rrtool channel   <root> <name> <expect-id> <target-id>
+ *       Commit one compare-and-swap channel operation; use 0 for
+ *       expect (channel absent) or target (clear the channel).
+ *
+ *   rrtool batch     <root> <ops-file>
+ *       Commit a batch of channel CAS operations.  Each non-comment
+ *       line is "<name>\t<expect>\t<target>" (tabs or spaces).
+ *
+ *   rrtool compact   <root>
+ *       Compact the commit log into a state snapshot.
+ *
+ *   rrtool snaplist  <root> [channel ...]
+ *       Open a read snapshot over the given channels (all channels if
+ *       none are named) and print each captured release id.
+ *
+ *   rrtool snapcat   <root> <channel> <relative-path>
+ *       Open a snapshot over <channel> and stream one of its files.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -375,12 +396,337 @@ tool_gc(int argc, char **argv)
 	return 0;
 }
 
+static uint64_t
+parse_id_arg(const char *s, int *ok)
+{
+	char *endp;
+	unsigned long long v;
+
+	errno = 0;
+	v = strtoull(s, &endp, 10);
+	if (errno != 0 || endp == s || *endp != '\0') {
+		*ok = 0;
+		return 0;
+	}
+	*ok = 1;
+	return (uint64_t)v;
+}
+
+static int
+tool_channels(int argc, char **argv)
+{
+	struct rr_receiver *rcv;
+	char **names = NULL;
+	uint64_t *ids = NULL;
+	size_t count = 0, i;
+	struct rr_error err;
+
+	if (argc != 1) {
+		fprintf(stderr, "usage: rrtool channels <root>\n");
+		return 2;
+	}
+	rcv = rr_receiver_open(argv[0], &err);
+	if (rcv == NULL) {
+		fprintf(stderr, "receiver open: %s\n", rr_error_message(&err));
+		return 1;
+	}
+	if (rr_channel_list(rcv, &names, &ids, &count, &err) != RR_OK) {
+		fprintf(stderr, "channels: %s\n", rr_error_message(&err));
+		rr_receiver_close(rcv);
+		return 1;
+	}
+	for (i = 0; i < count; i++)
+		printf("%s\t%llu\n", names[i],
+		    (unsigned long long)ids[i]);
+	rr_channel_list_free(names, ids, count);
+	rr_receiver_close(rcv);
+	return 0;
+}
+
+static int
+tool_channel(int argc, char **argv)
+{
+	struct rr_receiver *rcv;
+	struct rr_error err;
+	uint64_t expect, target;
+	int eok, tok;
+	int rc;
+
+	if (argc != 4) {
+		fprintf(stderr,
+		    "usage: rrtool channel <root> <name> <expect-id> "
+		    "<target-id>\n");
+		return 2;
+	}
+	expect = parse_id_arg(argv[2], &eok);
+	target = parse_id_arg(argv[3], &tok);
+	if (!eok || !tok) {
+		fprintf(stderr, "expect/target must be non-negative ids "
+		    "(0 means absent/clear)\n");
+		return 2;
+	}
+	rcv = rr_receiver_open(argv[0], &err);
+	if (rcv == NULL) {
+		fprintf(stderr, "receiver open: %s\n", rr_error_message(&err));
+		return 1;
+	}
+	rc = rr_channel_set(rcv, argv[1], expect, target, &err);
+	if (rc != RR_OK) {
+		fprintf(stderr, "REJECTED %s", rr_status_name(rc));
+		if (err.path[0])
+			fprintf(stderr, " channel=%s", err.path);
+		fprintf(stderr, ": %s\n", rr_error_message(&err));
+		rr_receiver_close(rcv);
+		return 1;
+	}
+	printf("committed channel %s -> %llu (seq %llu)\n", argv[1],
+	    (unsigned long long)target,
+	    (unsigned long long)rr_receiver_txn_seq(rcv));
+	rr_receiver_close(rcv);
+	return 0;
+}
+
+static int
+tool_batch(int argc, char **argv)
+{
+	struct rr_receiver *rcv;
+	struct rr_error err;
+	FILE *f;
+	char line[4096];
+	struct rr_channel_op *ops = NULL;
+	char **names = NULL;
+	size_t n = 0, cap = 0;
+	uint64_t seq = 0;
+	int rc;
+
+	if (argc != 2) {
+		fprintf(stderr, "usage: rrtool batch <root> <ops-file>\n");
+		return 2;
+	}
+	f = fopen(argv[1], "rb");
+	if (f == NULL) {
+		fprintf(stderr, "open ops file %s: %s\n", argv[1],
+		    strerror(errno));
+		return 1;
+	}
+	while (fgets(line, sizeof(line), f) != NULL) {
+		char *save = NULL, *name, *es, *ts;
+		uint64_t expect, target;
+		int eok, tok;
+		size_t len;
+
+		len = strlen(line);
+		while (len > 0 && (line[len - 1] == '\n' ||
+		    line[len - 1] == '\r'))
+			line[--len] = '\0';
+		name = strtok_r(line, " \t", &save);
+		if (name == NULL || name[0] == '#')
+			continue;
+		es = strtok_r(NULL, " \t", &save);
+		ts = strtok_r(NULL, " \t", &save);
+		if (es == NULL || ts == NULL ||
+		    strtok_r(NULL, " \t", &save) != NULL) {
+			fprintf(stderr, "malformed ops line: %s\n", line);
+			fclose(f);
+			return 2;
+		}
+		expect = parse_id_arg(es, &eok);
+		target = parse_id_arg(ts, &tok);
+		if (!eok || !tok) {
+			fprintf(stderr, "invalid id in ops line: %s\n", line);
+			fclose(f);
+			return 2;
+		}
+		if (n == cap) {
+			size_t ncap = cap ? cap * 2 : 8;
+			struct rr_channel_op *no = realloc(ops,
+			    ncap * sizeof(*no));
+			char **nn;
+
+			if (no == NULL) {
+				fprintf(stderr, "out of memory\n");
+				fclose(f);
+				return 1;
+			}
+			ops = no;
+			nn = realloc(names, ncap * sizeof(*nn));
+			if (nn == NULL) {
+				fprintf(stderr, "out of memory\n");
+				fclose(f);
+				return 1;
+			}
+			names = nn;
+			cap = ncap;
+		}
+		names[n] = strdup(name);
+		if (names[n] == NULL) {
+			fprintf(stderr, "out of memory\n");
+			fclose(f);
+			return 1;
+		}
+		ops[n].channel = names[n];
+		ops[n].expect_id = expect;
+		ops[n].target_id = target;
+		n++;
+	}
+	fclose(f);
+	if (n == 0) {
+		fprintf(stderr, "ops file %s contains no operations\n",
+		    argv[1]);
+		free(ops);
+		free(names);
+		return 2;
+	}
+	rcv = rr_receiver_open(argv[0], &err);
+	if (rcv == NULL) {
+		fprintf(stderr, "receiver open: %s\n", rr_error_message(&err));
+		for (size_t i = 0; i < n; i++)
+			free(names[i]);
+		free(names);
+		free(ops);
+		return 1;
+	}
+	rc = rr_channel_commit(rcv, ops, n, &seq, &err);
+	if (rc != RR_OK) {
+		fprintf(stderr, "BATCH REJECTED %s", rr_status_name(rc));
+		if (err.path[0])
+			fprintf(stderr, " channel=%s", err.path);
+		fprintf(stderr, ": %s\n", rr_error_message(&err));
+		rr_receiver_close(rcv);
+		for (size_t i = 0; i < n; i++)
+			free(names[i]);
+		free(names);
+		free(ops);
+		return 1;
+	}
+	printf("committed batch of %zu channels (seq %llu)\n", n,
+	    (unsigned long long)seq);
+	rr_receiver_close(rcv);
+	for (size_t i = 0; i < n; i++)
+		free(names[i]);
+	free(names);
+	free(ops);
+	return 0;
+}
+
+static int
+tool_compact(int argc, char **argv)
+{
+	struct rr_receiver *rcv;
+	struct rr_error err;
+	int rc;
+
+	if (argc != 1) {
+		fprintf(stderr, "usage: rrtool compact <root>\n");
+		return 2;
+	}
+	rcv = rr_receiver_open(argv[0], &err);
+	if (rcv == NULL) {
+		fprintf(stderr, "receiver open: %s\n", rr_error_message(&err));
+		return 1;
+	}
+	rc = rr_receiver_compact(rcv, &err);
+	if (rc != RR_OK) {
+		fprintf(stderr, "compact: %s\n", rr_error_message(&err));
+		rr_receiver_close(rcv);
+		return 1;
+	}
+	printf("commit log compacted (seq %llu)\n",
+	    (unsigned long long)rr_receiver_txn_seq(rcv));
+	rr_receiver_close(rcv);
+	return 0;
+}
+
+static int
+tool_snaplist(int argc, char **argv)
+{
+	struct rr_receiver *rcv;
+	struct rr_snapshot *snap;
+	struct rr_error err;
+	size_t i;
+
+	if (argc < 1) {
+		fprintf(stderr, "usage: rrtool snaplist <root> [channel ...]\n");
+		return 2;
+	}
+	rcv = rr_receiver_open(argv[0], &err);
+	if (rcv == NULL) {
+		fprintf(stderr, "receiver open: %s\n", rr_error_message(&err));
+		return 1;
+	}
+	if (argc == 1) {
+		snap = rr_snapshot_open_all(rcv, &err);
+	} else {
+		snap = rr_snapshot_open(rcv,
+		    (const char *const *)(argv + 1), (size_t)(argc - 1),
+		    &err);
+	}
+	if (snap == NULL) {
+		fprintf(stderr, "snapshot open: %s\n", rr_error_message(&err));
+		rr_receiver_close(rcv);
+		return 1;
+	}
+	for (i = 0; i < rr_snapshot_channel_count(snap); i++) {
+		const char *name = rr_snapshot_channel_name(snap, i);
+		uint64_t id = rr_snapshot_channel_id(snap, name);
+		printf("%s\t%llu\t%zu files\n", name,
+		    (unsigned long long)id,
+		    id ? rr_snapshot_file_count(snap, name) : 0);
+	}
+	rr_snapshot_close(snap);
+	rr_receiver_close(rcv);
+	return 0;
+}
+
+static int
+tool_snapcat(int argc, char **argv)
+{
+	struct rr_receiver *rcv;
+	struct rr_snapshot *snap;
+	struct rr_error err;
+	FILE *f;
+	char buf[65536];
+	size_t n;
+
+	if (argc != 3) {
+		fprintf(stderr,
+		    "usage: rrtool snapcat <root> <channel> <path>\n");
+		return 2;
+	}
+	rcv = rr_receiver_open(argv[0], &err);
+	if (rcv == NULL) {
+		fprintf(stderr, "receiver open: %s\n", rr_error_message(&err));
+		return 1;
+	}
+	snap = rr_snapshot_open(rcv, (const char *const *)(&argv[1]), 1,
+	    &err);
+	if (snap == NULL) {
+		fprintf(stderr, "snapshot open: %s\n", rr_error_message(&err));
+		rr_receiver_close(rcv);
+		return 1;
+	}
+	f = rr_snapshot_open_file(snap, argv[1], argv[2], &err);
+	if (f == NULL) {
+		fprintf(stderr, "snapcat: %s\n", rr_error_message(&err));
+		rr_snapshot_close(snap);
+		rr_receiver_close(rcv);
+		return 1;
+	}
+	while ((n = fread(buf, 1, sizeof(buf), f)) > 0)
+		fwrite(buf, 1, n, stdout);
+	fclose(f);
+	rr_snapshot_close(snap);
+	rr_receiver_close(rcv);
+	return 0;
+}
+
 int
 main(int argc, char **argv)
 {
 	if (argc < 2) {
 		fprintf(stderr,
-		    "usage: rrtool <manifest|receive|list|cat|gc> ...\n");
+		    "usage: rrtool <manifest|receive|list|cat|gc|"
+		    "channels|channel|batch|compact|snaplist|snapcat> ...\n");
 		return 2;
 	}
 	if (strcmp(argv[1], "manifest") == 0)
@@ -393,6 +739,27 @@ main(int argc, char **argv)
 		return tool_cat(argc - 2, argv + 2);
 	if (strcmp(argv[1], "gc") == 0)
 		return tool_gc(argc - 2, argv + 2);
+	if (strcmp(argv[1], "channels") == 0)
+		return tool_channels(argc - 2, argv + 2);
+	if (strcmp(argv[1], "channel") == 0 ||
+	    strcmp(argv[1], "channel-set") == 0 ||
+	    strcmp(argv[1], "set-channel") == 0)
+		return tool_channel(argc - 2, argv + 2);
+	if (strcmp(argv[1], "batch") == 0 ||
+	    strcmp(argv[1], "txn") == 0 ||
+	    strcmp(argv[1], "transaction") == 0)
+		return tool_batch(argc - 2, argv + 2);
+	if (strcmp(argv[1], "compact") == 0 ||
+	    strcmp(argv[1], "compact-log") == 0 ||
+	    strcmp(argv[1], "log-compact") == 0)
+		return tool_compact(argc - 2, argv + 2);
+	if (strcmp(argv[1], "snaplist") == 0 ||
+	    strcmp(argv[1], "snapshot") == 0 ||
+	    strcmp(argv[1], "snap") == 0)
+		return tool_snaplist(argc - 2, argv + 2);
+	if (strcmp(argv[1], "snapcat") == 0 ||
+	    strcmp(argv[1], "snapshot-cat") == 0)
+		return tool_snapcat(argc - 2, argv + 2);
 	fprintf(stderr, "unknown subcommand %s\n", argv[1]);
 	return 2;
 }
