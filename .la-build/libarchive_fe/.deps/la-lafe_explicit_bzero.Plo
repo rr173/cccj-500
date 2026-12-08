@@ -1,0 +1,6 @@
+libarchive_fe/la-lafe_explicit_bzero.lo: \
+ ../libarchive_fe/lafe_explicit_bzero.c /usr/include/stdc-predef.h \
+ ../libarchive_fe/lafe_platform.h config.h
+/usr/include/stdc-predef.h:
+../libarchive_fe/lafe_platform.h:
+config.h:
